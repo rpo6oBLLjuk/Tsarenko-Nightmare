@@ -518,14 +518,14 @@ MonoBehaviour:
   groundLayers:
     serializedVersion: 2
     m_Bits: 65
-  probeHeight: 1.25
+  probeHeight: 2
   probeDepth: 2
   footRadius: 0.1
-  maxGroundAngle: 65
+  maxGroundAngle: 85
   footOffset: 0.015
-  stepDistance: 1.5
+  stepDistance: 1
   stepAngle: 25
-  stepDuration: 0.25
+  stepDuration: 0.5
   stepHeight: 0.2
   useLateUpdate: 1
   drawGizmos: 1
@@ -603,10 +603,10 @@ CapsuleCollider:
   m_ProvidesContacts: 0
   m_Enabled: 1
   serializedVersion: 2
-  m_Radius: 0.75
-  m_Height: 0.75
+  m_Radius: 0.5
+  m_Height: 0.5
   m_Direction: 1
-  m_Center: {x: 0, y: 1, z: 0}
+  m_Center: {x: 0, y: 0.75, z: 0}
 --- !u!54 &4093297142453763026
 Rigidbody:
   m_ObjectHideFlags: 0
