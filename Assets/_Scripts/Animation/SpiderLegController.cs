@@ -48,9 +48,9 @@ public sealed class SpiderLegController : MonoBehaviour
     [Min(0f)] [SerializeField] private float footOffset = 0.015f;
 
     [Header("Gait")]
-    [Tooltip("Distance the body can travel before a planted foot needs a step. Also limits travel during a full group cycle.")]
+    [Tooltip("Body travel along a planted foot's surface before a step is needed. Height changes alone do not trigger steps.")]
     [Min(0.01f)] [SerializeField] private float stepDistance = 0.25f;
-    [Tooltip("Body rotation since a foot was planted that triggers a step, relative to its supporting surface.")]
+    [Tooltip("Body turn along a foot's surface that triggers a step. Body pitch and roll do not count as turns.")]
     [Range(1f, 90f)] [SerializeField] private float stepAngle = 25f;
     [Tooltip("Maximum time for one group's step. Steps automatically speed up with body movement and the number of groups.")]
     [Min(0.01f)] [SerializeField] private float stepDuration = 0.22f;
@@ -72,13 +72,17 @@ public sealed class SpiderLegController : MonoBehaviour
 
     private sealed class LegState
     {
+        public TwoBoneIKConstraint ik;
         public Transform target;
         public Transform hint;
         public Transform hip;
         public Vector3 homeLocal;
         public Vector3 hintLocal;
+        public Quaternion rotationOffset;
+        public float originalRotationWeight;
         public float reach;
         public Vector3 footPosition;
+        public Vector3 plantedHomeLocal;
         public Contact planted;
         public Contact landing;
         public Contact candidate;
@@ -165,6 +169,12 @@ public sealed class SpiderLegController : MonoBehaviour
     {
         initializationFailed = false;
         replantOnNextTick = true;
+        SetFootRotationWeights(true);
+    }
+
+    private void OnDisable()
+    {
+        SetFootRotationWeights(false);
     }
 
     private void Start()
@@ -274,11 +284,18 @@ public sealed class SpiderLegController : MonoBehaviour
                     return FailInitialization($"{label}: zero-length chain or Hint inside the leg skeleton.");
                 var state = new LegState
                 {
+                    ik = ik,
                     target = data.target,
                     hint = data.hint,
                     hip = data.root,
                     homeLocal = master.InverseTransformPoint(data.target.position),
                     hintLocal = data.hint != null ? master.InverseTransformPoint(data.hint.position) : Vector3.zero,
+                    // A disabled rotation channel may have a target whose axes differ
+                    // from the tip. Calibrate from the visible foot before enabling it.
+                    rotationOffset = Quaternion.Inverse(SurfaceFrame(SurfaceUp)) *
+                        (data.targetRotationWeight > 0f || data.maintainTargetRotationOffset
+                            ? data.target.rotation : data.tip.rotation),
+                    originalRotationWeight = data.targetRotationWeight,
                     reach = reach,
                     footPosition = data.target.position
                 };
@@ -294,6 +311,7 @@ public sealed class SpiderLegController : MonoBehaviour
         groups = groupedResult.ToArray();
         foreach (var state in states)
             maxLegReach = Mathf.Max(maxLegReach, state.reach);
+        SetFootRotationWeights(true);
         ResetFootPlacement();
         return true;
     }
@@ -361,11 +379,10 @@ public sealed class SpiderLegController : MonoBehaviour
             var home = master.TransformPoint(state.homeLocal);
             var support = state.stepping ? state.takeoff : state.planted;
             var supportMovement = support.IsValid ? FootPoint(support) - state.previousSupportPosition : Vector3.zero;
-            // Include motion away from the surface during corner transitions in the cadence.
-            // Only the forward lead is restricted to the surface plane.
+            // Body bounce on uneven ground must not accelerate the gait.
             var motion = (home - state.previousHomePosition - supportMovement) / deltaTime;
             state.velocity = Vector3.ProjectOnPlane(motion, SurfaceUp);
-            maxSpeed = Mathf.Max(maxSpeed, motion.magnitude);
+            maxSpeed = Mathf.Max(maxSpeed, state.velocity.magnitude);
             maxAngularSpeed = Mathf.Max(maxAngularSpeed,
                 Quaternion.Angle(state.previousBodyRotation, BodyRotationOnSupport(support)) / deltaTime);
             if (!state.stepping && state.planted.IsValid)
@@ -392,11 +409,15 @@ public sealed class SpiderLegController : MonoBehaviour
             state.hasCandidate = TryFindFoothold(home, lead, state, out state.candidate);
             if (state.stepping)
             {
-                if (state.hasCandidate)
-                    state.landing = state.candidate;
-                if (!IsReachableContact(state.landing, state) &&
-                    TryFindCloserContact(state, state.landing, out var landing))
-                    state.landing = landing;
+                // Hold the chosen surface through the swing. New probe hits on a stair
+                // must not pull a foot between different landing points every frame.
+                if (!IsReachableContact(state.landing, state))
+                {
+                    if (state.hasCandidate)
+                        state.landing = state.candidate;
+                    else if (TryFindCloserContact(state, state.landing, out var landing))
+                        state.landing = landing;
+                }
                 continue;
             }
 
@@ -456,7 +477,7 @@ public sealed class SpiderLegController : MonoBehaviour
         stepProgress = 0f;
         foreach (var state in groups[group])
         {
-            if (state.target == null || !state.hasCandidate)
+            if (!CanStartStep(state, stride))
                 continue;
             state.takeoff = state.planted;
             state.takeoffPosition = state.footPosition;
@@ -472,9 +493,22 @@ public sealed class SpiderLegController : MonoBehaviour
     {
         var urgency = 0f;
         foreach (var state in groups[group])
-            if (state.target != null && state.hasCandidate)
+            if (CanStartStep(state, stride))
                 urgency = Mathf.Max(urgency, StepUrgency(state, stride));
         return urgency;
+    }
+
+    private bool CanStartStep(LegState state, float stride)
+    {
+        if (state.target == null || !state.hasCandidate || !IsReachableContact(state.candidate, state))
+            return false;
+        if (!state.planted.IsValid)
+            return true;
+
+        // Other legs in the group may already be well placed. Avoid lifting them for
+        // an insignificant correction when only one member actually needs a step.
+        var minCorrection = Mathf.Max(0.005f, Mathf.Min(stride * 0.25f, footRadius * 0.5f));
+        return (FootPoint(state.candidate) - state.footPosition).sqrMagnitude > minCorrection * minCorrection;
     }
 
     private float StepUrgency(LegState state, float stride)
@@ -489,15 +523,15 @@ public sealed class SpiderLegController : MonoBehaviour
         // without endlessly stepping back onto the very same point.
         var comfortableReach = Mathf.Min(state.reach * 0.99f,
             Mathf.Max(state.reach * 0.9f, Vector3.Distance(hip, destination) + state.reach * 0.02f));
-        var distance = Vector3.Distance(state.footPosition, destination) / stride;
+        // Measure movement of the stance, not movement of raycast hits. A candidate
+        // jumping between a high and low tread cannot trigger a new step on its own.
+        var plantedHome = state.planted.collider.transform.TransformPoint(state.plantedHomeLocal);
+        var distance = Vector3.ProjectOnPlane(home - plantedHome, state.planted.Normal).magnitude / stride;
         var hipDistance = Vector3.Distance(state.footPosition, hip);
         var extension = hipDistance > Vector3.Distance(hip, destination) + state.reach * 0.01f
             ? hipDistance / comfortableReach : 0f;
         var rotation = Quaternion.Angle(state.plantedBodyRotation, BodyRotationOnSupport(state.planted)) / Mathf.Max(1f, stepAngle);
-        var groundAngle = Vector3.Angle(state.planted.Normal, SurfaceUp);
-        var slope = !state.hasCandidate || groundAngle > Vector3.Angle(state.candidate.Normal, SurfaceUp) + 1f
-            ? groundAngle / Mathf.Max(1f, maxGroundAngle) : 0f;
-        return Mathf.Max(Mathf.Max(distance, extension), Mathf.Max(rotation, slope));
+        return Mathf.Max(Mathf.Max(distance, extension), rotation);
     }
 
     private void AdvanceGroup()
@@ -553,7 +587,10 @@ public sealed class SpiderLegController : MonoBehaviour
 
     private Quaternion BodyRotationOnSupport(Contact support)
     {
-        return support.IsValid ? Quaternion.Inverse(support.collider.transform.rotation) * master.rotation : master.rotation;
+        // The frame's up axis is fixed to the contact. Only a change of heading along
+        // that surface counts towards Step Angle, rather than every body tilt.
+        var rotation = SurfaceFrame(support.IsValid ? support.Normal : SurfaceUp);
+        return support.IsValid ? Quaternion.Inverse(support.collider.transform.rotation) * rotation : rotation;
     }
 
     private Vector3 ClampToReach(Vector3 point, LegState state)
@@ -566,6 +603,7 @@ public sealed class SpiderLegController : MonoBehaviour
     {
         state.planted = contact;
         state.footPosition = FootPoint(contact);
+        state.plantedHomeLocal = contact.collider.transform.InverseTransformPoint(master.TransformPoint(state.homeLocal));
         state.plantedBodyRotation = BodyRotationOnSupport(contact);
         state.stepping = false;
     }
@@ -580,9 +618,47 @@ public sealed class SpiderLegController : MonoBehaviour
     private void ApplyTargets(LegState state)
     {
         if (state.target != null)
-            state.target.position = state.footPosition;
+        {
+            var normal = state.planted.IsValid ? state.planted.Normal : SurfaceUp;
+            if (state.stepping && state.landing.IsValid)
+            {
+                var startNormal = state.takeoff.IsValid ? state.takeoff.Normal : normal;
+                var t = stepProgress * stepProgress * (3f - 2f * stepProgress);
+                normal = Vector3.Slerp(startNormal, state.landing.Normal, t).normalized;
+            }
+            state.target.SetPositionAndRotation(state.footPosition, SurfaceFrame(normal) * state.rotationOffset);
+        }
         if (state.hint != null)
             state.hint.position = master.TransformPoint(state.hintLocal);
+    }
+
+    private Quaternion SurfaceFrame(Vector3 normal)
+    {
+        var up = SurfaceUp;
+        var forward = Vector3.ProjectOnPlane(master.forward, up);
+        if (forward.sqrMagnitude < 0.0001f)
+            forward = Vector3.Cross(master.right, up);
+        forward.Normalize();
+        // Removing the body's tilt before applying the contact normal preserves heading
+        // and the authored axes of each foot on floors, walls and ceilings alike.
+        var alignment = Vector3.Dot(up, normal) < -0.9999f
+            ? Quaternion.AngleAxis(180f, forward)
+            : Quaternion.FromToRotation(up, normal);
+        return alignment * Quaternion.LookRotation(forward, up);
+    }
+
+    private void SetFootRotationWeights(bool active)
+    {
+        if (states == null)
+            return;
+        foreach (var state in states)
+        {
+            if (state.ik == null)
+                continue;
+            var data = state.ik.data;
+            data.targetRotationWeight = active ? 1f : state.originalRotationWeight;
+            state.ik.data = data;
+        }
     }
 
     private Vector3 FootPoint(Contact contact)
