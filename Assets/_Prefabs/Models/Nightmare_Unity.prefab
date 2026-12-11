@@ -459,7 +459,7 @@ Animator:
   m_GameObject: {fileID: 1256508055818016462}
   m_Enabled: 1
   m_Avatar: {fileID: 9000000, guid: 24f1074dcfe9b944a9b7dea4b9136674, type: 3}
-  m_Controller: {fileID: 0}
+  m_Controller: {fileID: 9100000, guid: d149fe0800aa2494ebfd945bd93995fe, type: 2}
   m_CullingMode: 1
   m_UpdateMode: 0
   m_ApplyRootMotion: 1
@@ -504,13 +504,15 @@ MonoBehaviour:
   legGroups:
   - legs:
     - {fileID: 7240403984091884479}
-    - {fileID: 8669867957913454306}
     - {fileID: 7873392710675095530}
-    - {fileID: 3585486012439845219}
   - legs:
     - {fileID: 7080332652931456791}
-    - {fileID: 6806448195846437806}
     - {fileID: 1801432903362072630}
+  - legs:
+    - {fileID: 8669867957913454306}
+    - {fileID: 3585486012439845219}
+  - legs:
+    - {fileID: 6806448195846437806}
     - {fileID: 5659237538789456645}
   legacyLegs: []
   groundLayers:
@@ -521,9 +523,10 @@ MonoBehaviour:
   footRadius: 0.1
   maxGroundAngle: 65
   footOffset: 0.015
-  stepDistance: 0.5
+  stepDistance: 1.5
+  stepAngle: 25
   stepDuration: 0.25
-  stepHeight: 0.25
+  stepHeight: 0.2
   useLateUpdate: 1
   drawGizmos: 1
   drawTargetPoints: 1
@@ -546,7 +549,7 @@ MonoBehaviour:
   surfaceLayers:
     serializedVersion: 2
     m_Bits: 65
-  surfaceProbeDistance: 0.35
+  surfaceProbeDistance: 0.5
   surfaceRotationSpeed: 360
   mouseSensitivity: 0.15
   turnSpeed: 180
@@ -603,7 +606,7 @@ CapsuleCollider:
   m_Radius: 0.75
   m_Height: 0.75
   m_Direction: 1
-  m_Center: {x: 0, y: 0.75, z: 0}
+  m_Center: {x: 0, y: 1, z: 0}
 --- !u!54 &4093297142453763026
 Rigidbody:
   m_ObjectHideFlags: 0
