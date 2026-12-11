@@ -419,6 +419,10 @@ GameObject:
   - component: {fileID: 919134990493081175}
   - component: {fileID: 8588444720201715121}
   - component: {fileID: 6571563648036240734}
+  - component: {fileID: 3987665830438317404}
+  - component: {fileID: 2372735854701212496}
+  - component: {fileID: 1453917232771299595}
+  - component: {fileID: 4093297142453763026}
   m_Layer: 9
   m_Name: Nightmare_Unity
   m_TagString: Untagged
@@ -439,6 +443,7 @@ Transform:
   m_LocalScale: {x: 1, y: 1, z: 1}
   m_ConstrainProportionsScale: 0
   m_Children:
+  - {fileID: 5304273731701583285}
   - {fileID: 8406171024740597091}
   - {fileID: 6899942340928511144}
   - {fileID: 4213147139632974429}
@@ -496,34 +501,136 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::SpiderLegController
   master: {fileID: 8322907800764450139}
   selfCollisionRoot: {fileID: 337893012627214304}
-  legs:
-  - ik: {fileID: 7240403984091884479}
-    stepGroup: 0
-  - ik: {fileID: 7080332652931456791}
-    stepGroup: 1
-  - ik: {fileID: 8669867957913454306}
-    stepGroup: 0
-  - ik: {fileID: 6806448195846437806}
-    stepGroup: 1
-  - ik: {fileID: 7873392710675095530}
-    stepGroup: 0
-  - ik: {fileID: 1801432903362072630}
-    stepGroup: 1
-  - ik: {fileID: 3585486012439845219}
-    stepGroup: 0
-  - ik: {fileID: 5659237538789456645}
-    stepGroup: 1
+  legGroups:
+  - legs:
+    - {fileID: 7240403984091884479}
+    - {fileID: 8669867957913454306}
+    - {fileID: 7873392710675095530}
+    - {fileID: 3585486012439845219}
+  - legs:
+    - {fileID: 7080332652931456791}
+    - {fileID: 6806448195846437806}
+    - {fileID: 1801432903362072630}
+    - {fileID: 5659237538789456645}
+  legacyLegs: []
   groundLayers:
     serializedVersion: 2
-    m_Bits: 64
+    m_Bits: 65
   probeHeight: 1.25
   probeDepth: 2
+  footRadius: 0.1
   maxGroundAngle: 65
   footOffset: 0.015
-  stepDistance: 1
-  stepDuration: 0.22
+  stepDistance: 0.5
+  stepDuration: 0.25
   stepHeight: 0.25
-  useLateUpdate: 0
+  useLateUpdate: 1
+  drawGizmos: 1
+  drawTargetPoints: 1
+  drawRadius: 0
+  drawDirections: 1
+--- !u!114 &3987665830438317404
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1256508055818016462}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2b7ea38bbd2349f3bb6516a283f1747c, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::PlayerController
+  moveSpeed: 5
+  gravity: 20
+  surfaceLayers:
+    serializedVersion: 2
+    m_Bits: 65
+  surfaceProbeDistance: 0.35
+  surfaceRotationSpeed: 360
+  mouseSensitivity: 0.15
+  turnSpeed: 180
+  lockCursor: 1
+--- !u!114 &2372735854701212496
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1256508055818016462}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 62899f850307741f2a39c98a8b639597, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Unity.InputSystem::UnityEngine.InputSystem.PlayerInput
+  m_Actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
+  m_NotificationBehavior: 0
+  m_UIInputModule: {fileID: 0}
+  m_DeviceLostEvent:
+    m_PersistentCalls:
+      m_Calls: []
+  m_DeviceRegainedEvent:
+    m_PersistentCalls:
+      m_Calls: []
+  m_ControlsChangedEvent:
+    m_PersistentCalls:
+      m_Calls: []
+  m_ActionEvents: []
+  m_NeverAutoSwitchControlSchemes: 0
+  m_DefaultControlScheme: Keyboard&Mouse
+  m_DefaultActionMap: Player
+  m_SplitScreenIndex: -1
+  m_Camera: {fileID: 0}
+--- !u!136 &1453917232771299595
+CapsuleCollider:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1256508055818016462}
+  m_Material: {fileID: 0}
+  m_IncludeLayers:
+    serializedVersion: 2
+    m_Bits: 0
+  m_ExcludeLayers:
+    serializedVersion: 2
+    m_Bits: 0
+  m_LayerOverridePriority: 0
+  m_IsTrigger: 0
+  m_ProvidesContacts: 0
+  m_Enabled: 1
+  serializedVersion: 2
+  m_Radius: 0.75
+  m_Height: 0.75
+  m_Direction: 1
+  m_Center: {x: 0, y: 0.75, z: 0}
+--- !u!54 &4093297142453763026
+Rigidbody:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1256508055818016462}
+  serializedVersion: 5
+  m_Mass: 1
+  m_LinearDamping: 0
+  m_AngularDamping: 0.05
+  m_CenterOfMass: {x: 0, y: 0, z: 0}
+  m_InertiaTensor: {x: 1, y: 1, z: 1}
+  m_InertiaRotation: {x: 0, y: 0, z: 0, w: 1}
+  m_IncludeLayers:
+    serializedVersion: 2
+    m_Bits: 0
+  m_ExcludeLayers:
+    serializedVersion: 2
+    m_Bits: 0
+  m_ImplicitCom: 1
+  m_ImplicitTensor: 1
+  m_UseGravity: 1
+  m_IsKinematic: 0
+  m_Interpolate: 0
+  m_Constraints: 0
+  m_CollisionDetection: 0
 --- !u!1 &1342302212999589090
 GameObject:
   m_ObjectHideFlags: 0
@@ -985,6 +1092,37 @@ Transform:
   - {fileID: 2143726313526774030}
   m_Father: {fileID: 8755908138010524213}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!1 &3003401663267854653
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  serializedVersion: 6
+  m_Component:
+  - component: {fileID: 5304273731701583285}
+  m_Layer: 9
+  m_Name: CameraTarget
+  m_TagString: Untagged
+  m_Icon: {fileID: 0}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &5304273731701583285
+Transform:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 3003401663267854653}
+  serializedVersion: 2
+  m_LocalRotation: {x: 0.11279697, y: -0, z: -0, w: 0.9936181}
+  m_LocalPosition: {x: 0.51, y: 2.45, z: -3}
+  m_LocalScale: {x: 1, y: 1, z: 1}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {fileID: 337893012627214304}
+  m_LocalEulerAnglesHint: {x: 12.953, y: 0, z: 0}
 --- !u!1 &3019994601106478306
 GameObject:
   m_ObjectHideFlags: 0
