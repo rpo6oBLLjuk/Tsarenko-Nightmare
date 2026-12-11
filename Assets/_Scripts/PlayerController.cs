@@ -13,23 +13,23 @@ public sealed class PlayerController : MonoBehaviour
 {
     [Header("Movement")]
     [Tooltip("Walking speed in world-space meters per second.")]
-    [Min(0f)] [SerializeField] private float moveSpeed = 3f;
+    [Min(0f)][SerializeField] private float moveSpeed = 3f;
     [Tooltip("Downward acceleration in meters per second squared.")]
-    [Min(0f)] [SerializeField] private float gravity = 20f;
+    [Min(0f)][SerializeField] private float gravity = 20f;
 
     [Header("Surface Movement")]
     [Tooltip("Surfaces the spider can cling to. Other solid colliders still block movement.")]
     [SerializeField] private LayerMask surfaceLayers = Physics.DefaultRaycastLayers;
     [Tooltip("Maximum gap to a surface, including the distance to start turning onto a wall.")]
-    [Min(0.01f)] [SerializeField] private float surfaceProbeDistance = 0.35f;
-    [Tooltip("Speed of aligning the body's up axis with the surface normal, in degrees per second.")]
-    [Min(1f)] [SerializeField] private float surfaceRotationSpeed = 360f;
+    [Min(0.01f)][SerializeField] private float surfaceProbeDistance = 0.35f;
+    [Tooltip("Maximum speed of aligning the body's up axis with the surface normal, in degrees per second.")]
+    [Min(1f)][SerializeField] private float surfaceRotationSpeed = 360f;
 
     [Header("Rotation")]
     [Tooltip("Horizontal mouse sensitivity in degrees per pixel.")]
-    [Min(0f)] [SerializeField] private float mouseSensitivity = 0.15f;
+    [Min(0f)][SerializeField] private float mouseSensitivity = 0.15f;
     [Tooltip("Horizontal stick rotation speed in degrees per second.")]
-    [Min(0f)] [SerializeField] private float turnSpeed = 180f;
+    [Min(0f)][SerializeField] private float turnSpeed = 180f;
     [Tooltip("Capture the cursor for mouse look. Escape releases it; click the Game view to capture it again.")]
     [SerializeField] private bool lockCursor = true;
 
@@ -179,7 +179,10 @@ public sealed class PlayerController : MonoBehaviour
             : Quaternion.FromToRotation(up, normal);
         var targetRotation = alignment * rotation;
         var center = CapsuleCenter(position, rotation);
-        rotation = Quaternion.RotateTowards(rotation, targetRotation, surfaceRotationSpeed * deltaTime);
+        // Exponential damping eases into the surface normal at the same rate across
+        // frame rates and motor substeps. Player-controlled yaw remains immediate.
+        var rotationStep = Mathf.Min(Quaternion.Angle(rotation, targetRotation), Mathf.Max(1f, surfaceRotationSpeed) * deltaTime);
+        rotation = Quaternion.RotateTowards(rotation, targetRotation, rotationStep);
         // Rotate about the collider centre, so a centre offset does not drive the capsule
         // through the old surface while the root turns onto the new one.
         position += center - CapsuleCenter(position, rotation);
