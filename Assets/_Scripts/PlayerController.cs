@@ -57,6 +57,9 @@ public sealed class PlayerController : MonoBehaviour
     private bool bodyWasKinematic;
     private bool bodyUsedGravity;
     private RigidbodyInterpolation previousBodyInterpolation;
+    private Transform originalParent;
+    private Transform surfaceParent;
+    private Collider supportCollider;
     private bool motorEnabled;
     private InputAction moveAction;
     private InputAction lookAction;
@@ -78,6 +81,7 @@ public sealed class PlayerController : MonoBehaviour
         body = GetComponent<Rigidbody>();
         if (body == null)
             body = gameObject.AddComponent<Rigidbody>();
+        originalParent = transform.parent;
     }
 
     private void OnEnable()
@@ -121,6 +125,8 @@ public sealed class PlayerController : MonoBehaviour
         fallVelocity = Vector3.zero;
         hoverVelocity = Vector3.zero;
         IsGrounded = false;
+        supportCollider = null;
+        surfaceParent = originalParent;
         if (lockCursor && Application.isFocused)
             CaptureCursor();
     }
@@ -133,6 +139,7 @@ public sealed class PlayerController : MonoBehaviour
         Velocity = Vector3.zero;
         if (motorEnabled)
         {
+            //RestoreOriginalParent();
             if (capsule != null)
             {
                 capsule.enabled = false;
@@ -173,8 +180,10 @@ public sealed class PlayerController : MonoBehaviour
         }
 
         var input = Vector2.zero;
-        var position = body.position;
-        var rotation = body.rotation;
+        // A parent can move the player between frames, so read the world pose from
+        // the transform instead of the body pose cached by the motor.
+        var position = transform.position;
+        var rotation = transform.rotation;
         if (CanReadInput(lookAction, readCursorInput))
         {
             var look = lookAction.ReadValue<Vector2>();
@@ -202,6 +211,7 @@ public sealed class PlayerController : MonoBehaviour
         body.position = position;
         body.rotation = rotation;
         body.PublishTransform();
+        ApplySurfaceParent();
         Velocity = (position - startPosition) / deltaTime;
     }
 
@@ -264,6 +274,7 @@ public sealed class PlayerController : MonoBehaviour
             ApplyHover(ref position, rotation, hoverSupport.normal, gap, deltaTime);
             IsGrounded = true;
             fallVelocity = Vector3.zero;
+            supportCollider = hoverSupport.collider;
         }
         else
         {
@@ -271,7 +282,40 @@ public sealed class PlayerController : MonoBehaviour
                 fallVelocity = hoverVelocity;
             hoverVelocity = Vector3.zero;
             IsGrounded = false;
+            supportCollider = null;
         }
+    }
+
+    private void ApplySurfaceParent()
+    {
+        // Support colliders that belong to the player are never used as a parent.
+        var target = originalParent;
+        if (supportCollider != null)
+        {
+            var support = supportCollider.transform;
+            if (support != transform && !support.IsChildOf(transform))
+                target = support;
+        }
+
+        if (target == surfaceParent)
+            return;
+
+        // Keep the world pose, so the hierarchy change never moves the capsule.
+        transform.SetParent(target, true);
+        surfaceParent = target;
+        body.position = transform.position;
+        body.rotation = transform.rotation;
+    }
+
+    private void RestoreOriginalParent()
+    {
+        if (body == null || transform.parent == originalParent)
+            return;
+
+        transform.SetParent(originalParent, true);
+        surfaceParent = originalParent;
+        body.position = transform.position;
+        body.rotation = transform.rotation;
     }
 
     private void ApplyHover(ref Vector3 position, Quaternion rotation, Vector3 normal, float gap, float deltaTime)
