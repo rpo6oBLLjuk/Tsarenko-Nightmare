@@ -20,10 +20,16 @@ public sealed class PlayerController : MonoBehaviour
     [Header("Surface Movement")]
     [Tooltip("Surfaces the spider can cling to. Other solid colliders still block movement.")]
     [SerializeField] private LayerMask surfaceLayers = Physics.DefaultRaycastLayers;
-    [Tooltip("Maximum gap to a surface, including the distance to start turning onto a wall.")]
+    [Tooltip("Extra surface detection range beyond Hover Height, including the distance to start turning onto a wall.")]
     [Min(0.01f)][SerializeField] private float surfaceProbeDistance = 0.35f;
     [Tooltip("Maximum speed of aligning the body's up axis with the surface normal, in degrees per second.")]
     [Min(1f)][SerializeField] private float surfaceRotationSpeed = 360f;
+
+    [Header("Hover")]
+    [Tooltip("Desired gap between the capsule and its supporting surface, in world-space meters.")]
+    [Min(0f)][SerializeField] private float hoverHeight = 0.15f;
+    [Tooltip("Time for the capsule to settle back to its hover height. Larger values soften the response to uneven surfaces.")]
+    [Min(0.01f)][SerializeField] private float hoverSmoothTime = 0.2f;
 
     [Header("Rotation")]
     [Tooltip("Horizontal mouse sensitivity in degrees per pixel.")]
@@ -42,31 +48,33 @@ public sealed class PlayerController : MonoBehaviour
     private Rigidbody body;
     private CharacterController legacyController;
     private bool legacyControllerWasEnabled;
+    private Vector3 previousCapsuleCenter;
+    private float previousCapsuleRadius;
+    private float previousCapsuleHeight;
+    private int previousCapsuleDirection;
+    private bool capsuleWasEnabled;
+    private bool capsuleWasTrigger;
+    private bool bodyWasKinematic;
+    private bool bodyUsedGravity;
+    private RigidbodyInterpolation previousBodyInterpolation;
     private bool motorEnabled;
     private InputAction moveAction;
     private InputAction lookAction;
     private Vector3 fallVelocity;
+    private Vector3 hoverVelocity;
     private bool cursorCaptured;
 
     public Vector3 Velocity { get; private set; }
     public bool IsGrounded { get; private set; }
     public Vector3 SurfaceUp => transform.up;
+    private float HoverClearance => Mathf.Max(SkinWidth, hoverHeight);
 
     private void Awake()
     {
-        // Existing instances have a CharacterController. Preserve its authored capsule
-        // without requiring a prefab edit; the motor uses an arbitrarily oriented collider.
         legacyController = GetComponent<CharacterController>();
         capsule = GetComponent<CapsuleCollider>();
         if (capsule == null)
             capsule = gameObject.AddComponent<CapsuleCollider>();
-        if (legacyController != null)
-        {
-            capsule.center = legacyController.center;
-            capsule.radius = legacyController.radius;
-            capsule.height = Mathf.Max(legacyController.height, capsule.radius * 2f);
-        }
-        capsule.direction = 1;
         body = GetComponent<Rigidbody>();
         if (body == null)
             body = gameObject.AddComponent<Rigidbody>();
@@ -85,9 +93,25 @@ public sealed class PlayerController : MonoBehaviour
             return;
         }
 
+        previousCapsuleCenter = capsule.center;
+        previousCapsuleRadius = capsule.radius;
+        previousCapsuleHeight = capsule.height;
+        previousCapsuleDirection = capsule.direction;
+        capsuleWasEnabled = capsule.enabled;
+        capsuleWasTrigger = capsule.isTrigger;
+        bodyWasKinematic = body.isKinematic;
+        bodyUsedGravity = body.useGravity;
+        previousBodyInterpolation = body.interpolation;
         legacyControllerWasEnabled = legacyController != null && legacyController.enabled;
         if (legacyController != null)
+        {
+            // Preserve the legacy capsule while the motor owns the physics settings.
+            capsule.center = legacyController.center;
+            capsule.radius = legacyController.radius;
+            capsule.height = Mathf.Max(legacyController.height, capsule.radius * 2f);
             legacyController.enabled = false;
+        }
+        capsule.direction = 1;
         capsule.enabled = true;
         capsule.isTrigger = false;
         body.isKinematic = true;
@@ -95,6 +119,7 @@ public sealed class PlayerController : MonoBehaviour
         body.interpolation = RigidbodyInterpolation.None;
         motorEnabled = true;
         fallVelocity = Vector3.zero;
+        hoverVelocity = Vector3.zero;
         IsGrounded = false;
         if (lockCursor && Application.isFocused)
             CaptureCursor();
@@ -103,12 +128,29 @@ public sealed class PlayerController : MonoBehaviour
     private void OnDisable()
     {
         fallVelocity = Vector3.zero;
+        hoverVelocity = Vector3.zero;
         IsGrounded = false;
         Velocity = Vector3.zero;
-        if (motorEnabled && legacyController != null)
+        if (motorEnabled)
         {
-            capsule.enabled = false;
-            legacyController.enabled = legacyControllerWasEnabled;
+            if (capsule != null)
+            {
+                capsule.enabled = false;
+                capsule.center = previousCapsuleCenter;
+                capsule.radius = previousCapsuleRadius;
+                capsule.height = previousCapsuleHeight;
+                capsule.direction = previousCapsuleDirection;
+                capsule.isTrigger = capsuleWasTrigger;
+                capsule.enabled = capsuleWasEnabled;
+            }
+            if (body != null)
+            {
+                body.useGravity = bodyUsedGravity;
+                body.interpolation = previousBodyInterpolation;
+                body.isKinematic = bodyWasKinematic;
+            }
+            if (legacyController != null)
+                legacyController.enabled = legacyControllerWasEnabled;
         }
         motorEnabled = false;
         ReleaseCursor();
@@ -122,7 +164,7 @@ public sealed class PlayerController : MonoBehaviour
 
     private void Update()
     {
-        var readInput = UpdateCursor();
+        var readCursorInput = UpdateCursor();
         var deltaTime = Time.deltaTime;
         if (deltaTime <= 0f || capsule == null || !capsule.enabled || body == null)
         {
@@ -133,7 +175,7 @@ public sealed class PlayerController : MonoBehaviour
         var input = Vector2.zero;
         var position = body.position;
         var rotation = body.rotation;
-        if (readInput)
+        if (CanReadInput(lookAction, readCursorInput))
         {
             var look = lookAction.ReadValue<Vector2>();
             // Pointer input is displacement per frame; stick input is a rotation rate.
@@ -141,14 +183,15 @@ public sealed class PlayerController : MonoBehaviour
                 ? look.x * mouseSensitivity
                 : Mathf.Clamp(look.x, -1f, 1f) * turnSpeed * deltaTime;
             rotation = Quaternion.AngleAxis(yaw, rotation * Vector3.up) * rotation;
-            input = Vector2.ClampMagnitude(moveAction.ReadValue<Vector2>(), 1f);
         }
+        if (CanReadInput(moveAction, readCursorInput))
+            input = Vector2.ClampMagnitude(moveAction.ReadValue<Vector2>(), 1f);
 
         var startPosition = position;
         GetCapsule(position, rotation, out _, out _, out var radius);
         // Sweep every displacement; smaller steps also let surface probes follow corners
         // at high speed instead of skipping from one side of a ledge to the other.
-        var travel = (moveSpeed + fallVelocity.magnitude + gravity * deltaTime) * deltaTime;
+        var travel = (moveSpeed + fallVelocity.magnitude + hoverVelocity.magnitude + gravity * deltaTime) * deltaTime;
         var steps = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(deltaTime * 60f, Mathf.Max(
             travel / Mathf.Max(0.05f, radius * 0.25f), surfaceRotationSpeed * deltaTime / 5f))), 1, 64);
         var stepTime = deltaTime / steps;
@@ -170,7 +213,7 @@ public sealed class PlayerController : MonoBehaviour
         var hasSupport = TryFindSupport(position, rotation, up, out var support, out _);
         var wall = default(RaycastHit);
         var hasWall = direction.sqrMagnitude > 0.0001f &&
-            TryCast(position, rotation, direction.normalized, surfaceProbeDistance + moveSpeed * deltaTime, out wall) &&
+            TryCast(position, rotation, direction.normalized, HoverClearance + surfaceProbeDistance + moveSpeed * deltaTime, out wall) &&
             IsClimbable(wall.collider) && Vector3.Dot(wall.normal, up) < 0.95f;
 
         var normal = hasWall ? wall.normal : hasSupport ? support.normal : Vector3.up;
@@ -187,55 +230,118 @@ public sealed class PlayerController : MonoBehaviour
         // through the old surface while the root turns onto the new one.
         position += center - CapsuleCenter(position, rotation);
         ResolveOverlaps(ref position, rotation);
-        if (hasWall)
-        {
-            // Establish contact with the new wall while the floor still supports us.
-            // Otherwise slow movement can keep selecting the old floor and undo the turn.
-            GetCapsule(position, rotation, out var top, out var bottom, out var radius);
-            var wallGap = Mathf.Min(Vector3.Dot(top - wall.point, wall.normal),
-                Vector3.Dot(bottom - wall.point, wall.normal)) - radius - SkinWidth;
-            if (wallGap > 0f)
-                MoveAndSlide(ref position, rotation, -wall.normal * Mathf.Min(wallGap, surfaceProbeDistance));
-        }
 
+        var wasGrounded = IsGrounded;
         IsGrounded = hasSupport || hasWall;
         if (IsGrounded)
+        {
+            if (!wasGrounded)
+                hoverVelocity = fallVelocity;
             fallVelocity = Vector3.zero;
+        }
         else
+        {
+            if (wasGrounded)
+                fallVelocity = hoverVelocity;
+            hoverVelocity = Vector3.zero;
             fallVelocity = Vector3.ClampMagnitude(fallVelocity + Vector3.down * (gravity * deltaTime), TerminalFallSpeed);
+        }
 
         direction = rotation * new Vector3(input.x, 0f, input.y);
         MoveAndSlide(ref position, rotation, (direction * moveSpeed + fallVelocity) * deltaTime);
 
         up = rotation * Vector3.up;
-        if (TryFindSupport(position, rotation, up, out _, out var gap))
+        // Keep using the approaching wall during a transition, even while the old
+        // floor is still under the capsule. Both use the same soft height correction.
+        var supportDirection = hasWall ? wall.normal : up;
+        var hasHoverSupport = TryFindSupport(position, rotation, supportDirection, out var hoverSupport, out var gap);
+        if (!hasHoverSupport && hasWall)
+            hasHoverSupport = TryFindSupport(position, rotation, up, out hoverSupport, out gap);
+        if (hasHoverSupport)
         {
-            MoveAndSlide(ref position, rotation, -up * gap);
+            if (!IsGrounded)
+                hoverVelocity = fallVelocity;
+            ApplyHover(ref position, rotation, hoverSupport.normal, gap, deltaTime);
             IsGrounded = true;
             fallVelocity = Vector3.zero;
         }
-        else if (!hasWall)
+        else
+        {
+            if (IsGrounded)
+                fallVelocity = hoverVelocity;
+            hoverVelocity = Vector3.zero;
             IsGrounded = false;
+        }
+    }
+
+    private void ApplyHover(ref Vector3 position, Quaternion rotation, Vector3 normal, float gap, float deltaTime)
+    {
+        // Retain only velocity along this support's normal. Changing from a floor to
+        // a wall must not turn the previous vertical response into sideways drift.
+        var speed = Vector3.Dot(hoverVelocity, normal);
+        var nextGap = Mathf.SmoothDamp(gap, HoverClearance, ref speed,
+            Mathf.Max(0.01f, hoverSmoothTime), Mathf.Infinity, deltaTime);
+        var correction = nextGap - gap;
+        var start = position;
+        MoveAndSlide(ref position, rotation, normal * correction);
+
+        // Discard spring velocity that was blocked by solid geometry, rather than
+        // accumulating it and releasing a jerk when the obstruction disappears.
+        var actualCorrection = Vector3.Dot(position - start, normal);
+        hoverVelocity = Mathf.Abs(actualCorrection - correction) > 0.001f
+            ? Vector3.zero : normal * speed;
     }
 
     private bool TryFindSupport(Vector3 position, Quaternion rotation, Vector3 up, out RaycastHit hit, out float gap)
     {
-        // Lift the query capsule before casting so an existing contact does not become
-        // a zero-distance overlap. Rounded edge normals allow the motor to wrap ledges.
-        var lift = surfaceProbeDistance + SkinWidth;
-        if (TryCast(position + up * lift, rotation, -up, lift + surfaceProbeDistance, out hit) &&
-            IsClimbable(hit.collider))
-        {
-            gap = hit.distance - lift - SkinWidth;
-            return true;
-        }
+        // Inset the query instead of lifting it into nearby ceilings or overhangs.
+        GetCapsule(position, rotation, out var top, out var bottom, out var radius);
+        var inset = Mathf.Min(SkinWidth, radius * 0.5f);
         gap = 0f;
-        return false;
+        if (!TryCast(position, rotation, -up, HoverClearance + surfaceProbeDistance + inset, out hit, inset) ||
+            !IsClimbable(hit.collider))
+            return false;
+
+        var axis = top - bottom;
+        var previousNormal = Vector3.zero;
+        for (var iteration = 0; iteration < 4; iteration++)
+        {
+            var t = axis.sqrMagnitude > 0f
+                ? Mathf.Clamp01(Vector3.Dot(hit.point - bottom, axis) / axis.sqrMagnitude) : 0f;
+            var separation = bottom + axis * t - hit.point;
+            var distance = separation.magnitude;
+            gap = Mathf.Max(0f, distance - radius);
+            if (distance <= 0.0001f)
+                break;
+
+            // Measure from the current capsule to the surface point, then refine it.
+            // At an edge, the future contact's tangent plane understates this gap.
+            var normal = separation / distance;
+            if (iteration == 3 || Vector3.Dot(normal, hit.normal) >= 0.99999f)
+            {
+                hit.normal = normal;
+                break;
+            }
+
+            // A stable face normal gives the shortest query on a flat/sloped face.
+            // Changing normals at rounded features use the current separation instead.
+            var probeNormal = Vector3.Dot(previousNormal, hit.normal) >= 0.99999f ? hit.normal : normal;
+            previousNormal = hit.normal;
+            if (!TryCast(position, rotation, -probeNormal, gap + inset + SkinWidth, out var refinedHit, inset))
+            {
+                hit.normal = normal;
+                break;
+            }
+            if (!IsClimbable(refinedHit.collider) || Vector3.Dot(refinedHit.normal, up) <= 0.001f)
+                return false;
+            hit = refinedHit;
+        }
+        return true;
     }
 
     private void MoveAndSlide(ref Vector3 position, Quaternion rotation, Vector3 movement)
     {
-        for (var iteration = 0; iteration < 5 && movement.sqrMagnitude > 0.0000001f; iteration++)
+        for (var iteration = 0; iteration < 5 && movement.sqrMagnitude > 0.0000000001f; iteration++)
         {
             var distance = movement.magnitude;
             var direction = movement / distance;
@@ -254,9 +360,11 @@ public sealed class PlayerController : MonoBehaviour
         ResolveOverlaps(ref position, rotation);
     }
 
-    private bool TryCast(Vector3 position, Quaternion rotation, Vector3 direction, float distance, out RaycastHit nearestHit)
+    private bool TryCast(Vector3 position, Quaternion rotation, Vector3 direction, float distance, out RaycastHit nearestHit,
+        float radiusInset = 0f)
     {
         GetCapsule(position, rotation, out var top, out var bottom, out var radius);
+        radius -= radiusInset;
         var count = Physics.CapsuleCastNonAlloc(top, bottom, radius, direction, castHits, distance,
             Physics.AllLayers, QueryTriggerInteraction.Ignore);
         var results = count == castHits.Length
@@ -353,6 +461,12 @@ public sealed class PlayerController : MonoBehaviour
             return false;
         }
         return Cursor.lockState == CursorLockMode.Locked;
+    }
+
+    private bool CanReadInput(InputAction action, bool readCursorInput)
+    {
+        return Application.isFocused && (readCursorInput ||
+            action.activeControl?.device is Gamepad || action.activeControl?.device is Joystick);
     }
 
     private void CaptureCursor()

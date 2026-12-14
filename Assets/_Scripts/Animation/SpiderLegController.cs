@@ -3,10 +3,11 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Animations.Rigging;
 using UnityEngine.Serialization;
+using Contact = SpiderFootProbe.Contact;
 
 /// <summary>
-/// Moves existing IK targets, not the character or its bones. The master must be
-/// an independent control transform, such as IK/SpiderMaster, not an animated bone.
+/// Drives existing Animation Rigging foot targets. Leg groups step together; the
+/// spider's transform, Animator and skeleton remain under their existing owners.
 /// </summary>
 [DisallowMultipleComponent]
 [DefaultExecutionOrder(100)]
@@ -16,10 +17,10 @@ public sealed class SpiderLegController : MonoBehaviour
     [Serializable]
     public sealed class LegGroup
     {
+        [Tooltip("Two Bone IK constraints assigned to this gait group.")]
         public List<TwoBoneIKConstraint> legs = new List<TwoBoneIKConstraint>();
     }
 
-    // Read the old flat list without exposing numeric group assignments in the Inspector.
     [Serializable]
     private sealed class LegacyLeg
     {
@@ -28,206 +29,143 @@ public sealed class SpiderLegController : MonoBehaviour
     }
 
     [Header("References")]
-    [Tooltip("Independent head/body control. Its starting pose defines the resting stance.")]
+    [Tooltip("Unanimated SpiderMaster control transform. Its original foot-target layout defines the stance.")]
     [SerializeField] private Transform master;
-    [Tooltip("Colliders below this transform are ignored by ground probes.")]
+    [Tooltip("Character root. All its colliders are ignored while searching for footholds.")]
     [SerializeField] private Transform selfCollisionRoot;
-    [Tooltip("Legs inside a group step together. The group needing correction most steps first; ties use list order. Empty groups are ignored.")]
+    [Tooltip("Each list is a gait group. Its supported legs lift and land together. Put each constraint in one group.")]
     [SerializeField] private List<LegGroup> legGroups = new List<LegGroup>();
     [FormerlySerializedAs("legs")]
     [SerializeField, HideInInspector] private LegacyLeg[] legacyLegs = Array.Empty<LegacyLeg>();
 
-    [Header("Ground (world-space meters)")]
+    [Header("Surface probes (world-space units)")]
+    [Tooltip("Only colliders on these layers can support a foot. Set these to the same layers used by the surface movement controller.")]
     [SerializeField] private LayerMask groundLayers = Physics.DefaultRaycastLayers;
+    [Tooltip("Probe start distance above each desired foot position, measured along Spider Up.")]
     [Min(0.01f)] [SerializeField] private float probeHeight = 1.25f;
+    [Tooltip("How far a foot probes below its desired position. Increase for deep gaps, large body offsets or gravity transitions.")]
     [Min(0.01f)] [SerializeField] private float probeDepth = 2f;
-    [Tooltip("Search radius beside a foot in the current surface plane, including ledges. Zero uses only a ray.")]
+    [Tooltip("Sphere-cast radius for finding ledges, narrow surfaces and nearby corners. Zero uses rays and bone sweeps only.")]
     [Min(0f)] [SerializeField] private float footRadius = 0.1f;
-    [Tooltip("Maximum surface angle relative to the spider's up axis, including during wall transitions.")]
-    [Range(0f, 85f)] [SerializeField] private float maxGroundAngle = 65f;
+    [Tooltip("Distance of the foot target above the contact surface.")]
     [Min(0f)] [SerializeField] private float footOffset = 0.015f;
+    [Tooltip("Preferred separation between planted feet and planned landings. A foot keeps its grip if no free spot is reachable.")]
+    [Min(0f)] [SerializeField] private float footSpacing = 0.07f;
+    [Tooltip("Contact angle relative to SpiderMaster.up. Values above 90 allow gripping the far side of a rim.")]
+    [Range(0f, 180f)] [SerializeField] private float maxGroundAngle = 110f;
+    [Tooltip("Depth of the inward sweeps under the spider for rounded surfaces, steps and narrow ledges.")]
+    [Min(0f)] [SerializeField] private float edgeSearchDepth = 0.65f;
+    [Tooltip("Additional inward probe samples. Zero is fastest; add samples for sparse surfaces or large gaps.")]
+    [Range(0, 8)] [SerializeField] private int edgeSearchSamples = 3;
+    [Tooltip("Apply two IK bone-segment obstruction checks before accepting a foothold.")]
+    [SerializeField] private bool preventLegsThroughGeometry = true;
+    [Tooltip("Maximum fraction of each leg's measured length. Leave a little room for body animation.")]
+    [Range(0.5f, 1f)] [SerializeField] private float reachLimit = 0.97f;
 
-    [Header("Gait")]
-    [Tooltip("Body travel along a planted foot's surface before a step is needed. Height changes alone do not trigger steps.")]
-    [Min(0.01f)] [SerializeField] private float stepDistance = 0.25f;
-    [Tooltip("Body turn along a foot's surface that triggers a step. Body pitch and roll do not count as turns.")]
-    [Range(1f, 90f)] [SerializeField] private float stepAngle = 25f;
-    [Tooltip("Maximum time for one group's step. Steps automatically speed up with body movement and the number of groups.")]
-    [Min(0.01f)] [SerializeField] private float stepDuration = 0.22f;
-    [Min(0f)] [SerializeField] private float stepHeight = 0.15f;
+    [Header("Gait (world-space units and seconds)")]
+    [Tooltip("Number of overlapping groups. One gives a strict sequence. With multiple groups at least one stays planted.")]
+    [Min(1)] [SerializeField] private int maxMovingGroups = 2;
+    [Tooltip("Distance between the planted point and the next foothold that requests a step.")]
+    [Min(0.01f)] [SerializeField] private float stepDistance = 0.34f;
+    [Tooltip("Body rotation relative to the support or change of contact normal that requests a step, in degrees.")]
+    [Range(1f, 90f)] [SerializeField] private float stepAngle = 20f;
+    [Tooltip("Time for a slow step. The gait speeds up with translation, rotation and the number of groups.")]
+    [Min(0.01f)] [SerializeField] private float stepDuration = 0.14f;
+    [Tooltip("Travel speed between footholds, in meters per second. The arc can use up to 1.5 times this speed to clear obstacles.")]
+    [Min(0.1f)] [SerializeField] private float stepSpeed = 17f;
+    [Tooltip("Clearance above a step. Feet rise early on ascent and descend late on the way down.")]
+    [Min(0f)] [SerializeField] private float stepHeight = 0.18f;
+    [Tooltip("Look ahead in seconds using each foot's motion relative to the support, including turns in place.")]
+    [Min(0f)] [SerializeField] private float predictionTime = 0.065f;
+    [Tooltip("Limit the look-ahead distance in meters. Keep below Step Distance to avoid a second step on stopping.")]
+    [Min(0f)] [SerializeField] private float strideLead = 0.28f;
+    [Tooltip("Blend the foot frame to the contact normal. Set to zero when foot orientation is animated separately.")]
+    [Range(0f, 1f)] [SerializeField] private float footRotationWeight = 1f;
 
-    [Header("Evaluation")]
-    [Tooltip("Enabled: move IK targets in LateUpdate. Disabled: move them in Update, before normal Animator evaluation.")]
-    [SerializeField] private bool useLateUpdate = false;
-
-    [Header("Gizmos")]
-    [Tooltip("Show debug gizmos while this controller is selected.")]
+    [Header("Diagnostics")]
     [SerializeField] private bool drawGizmos = true;
-    [Tooltip("Show resting positions, current foot targets and landing points.")]
     [SerializeField] private bool drawTargetPoints = true;
-    [Tooltip("Show the ground search radius and the distance that triggers a step.")]
-    [SerializeField] private bool drawRadius = true;
-    [Tooltip("Show arrows for ground probes, steps towards landing points and body movement.")]
+    [SerializeField] private bool drawRadius;
     [SerializeField] private bool drawDirections = true;
 
     private sealed class LegState
     {
         public TwoBoneIKConstraint ik;
-        public Transform target;
-        public Transform hint;
-        public Transform hip;
-        public Vector3 homeLocal;
-        public Vector3 hintLocal;
-        public Quaternion rotationOffset;
+        public Transform target, hint, hip;
+        public Vector3 homeLocal, hintLocal, home;
+        public Quaternion restRotation;
         public float originalRotationWeight;
-        public float reach;
-        public Vector3 footPosition;
-        public Vector3 plantedHomeLocal;
-        public Contact planted;
-        public Contact landing;
-        public Contact candidate;
-        public Contact takeoff;
-        public Vector3 takeoffPosition;
-        public Vector3 previousHomePosition;
-        public Vector3 previousSupportPosition;
-        public Quaternion previousBodyRotation;
-        public Quaternion plantedBodyRotation;
-        public Vector3 velocity;
-        public bool hasCandidate;
-        public bool stepping;
+        public SpiderFootProbe.Chain chain;
+        public Contact planted, candidate, landing;
+        public Quaternion plantedFrame;
+        public Vector3 stridePoint, previousStridePoint, previousFoot, lead;
+        public Transform previousSupport;
+        public float urgency;
     }
 
-    // Keep contacts in the collider's local space so planted feet follow platforms.
-    private struct Contact
+    private sealed class GaitGroup
     {
-        public Collider collider;
-        public Vector3 localPoint;
-        public Vector3 localNormal;
-
-        public bool IsValid => collider != null && collider.enabled && collider.gameObject.activeInHierarchy;
-        public Vector3 Point => collider.transform.TransformPoint(localPoint);
-        public Vector3 Normal => collider.transform.TransformDirection(localNormal).normalized;
+        public LegState[] legs;
+        public float progress;
+        public bool moving;
     }
 
-    private const float GizmoPointRadius = 0.035f;
-
-    private readonly RaycastHit[] hits = new RaycastHit[32];
-    private readonly RaycastHit[] sphereHits = new RaycastHit[32];
-    private Animator animator;
-    private PlayerController movementController;
+    private readonly SpiderFootProbe probe = new SpiderFootProbe();
+    private readonly List<Vector3> occupied = new List<Vector3>();
     private LegState[] states;
-    private LegState[][] groups;
-    private Vector3 previousMasterPosition;
-    private float maxLegReach;
-    private int activeGroup = -1;
-    private int nextGroupIndex;
-    private float stepProgress;
-    private bool replantOnNextTick;
+    private GaitGroup[] groups;
+    private Animator animator;
+    private Vector3 previousPosition;
+    private Quaternion previousRotation;
+    private float longestLeg;
+    private int nextGroup;
     private bool initializationFailed;
 
     public bool IsInitialized => states != null;
     public int SteppingLegCount { get; private set; }
-    private Vector3 SurfaceUp => movementController != null ? movementController.SurfaceUp
-        : master != null ? master.up : transform.up;
 
-    private void Reset()
-    {
-        FindIKLegs();
-    }
+    private void Reset() => FindIKLegs();
 
-    private void OnValidate()
-    {
-        MigrateLegacyLegs();
-    }
-
-    private void MigrateLegacyLegs()
-    {
-        if (legacyLegs == null || legacyLegs.Length == 0)
-            return;
-
-        if (legGroups == null || legGroups.Count == 0)
-        {
-            var migratedGroups = new SortedDictionary<int, LegGroup>();
-            foreach (var leg in legacyLegs)
-            {
-                if (leg == null)
-                    continue;
-                var groupIndex = Mathf.Max(0, leg.stepGroup);
-                if (!migratedGroups.TryGetValue(groupIndex, out var group))
-                {
-                    group = new LegGroup();
-                    migratedGroups.Add(groupIndex, group);
-                }
-                group.legs.Add(leg.ik);
-            }
-            legGroups = new List<LegGroup>(migratedGroups.Values);
-        }
-        legacyLegs = Array.Empty<LegacyLeg>();
-    }
+    private void OnValidate() => MigrateLegacyLegs();
 
     private void OnEnable()
     {
         initializationFailed = false;
-        replantOnNextTick = true;
-        SetFootRotationWeights(true);
     }
 
     private void OnDisable()
     {
-        SetFootRotationWeights(false);
+        if (states == null) return;
+        foreach (var leg in states)
+        {
+            if (leg.ik != null) leg.ik.data.targetRotationWeight = leg.originalRotationWeight;
+            if (master == null) continue;
+            if (leg.target != null) leg.target.SetPositionAndRotation(master.TransformPoint(leg.homeLocal), master.rotation * leg.restRotation);
+            if (leg.hint != null) leg.hint.position = master.TransformPoint(leg.hintLocal);
+        }
+        states = null;
+        groups = null;
+        SteppingLegCount = 0;
     }
 
-    private void Start()
-    {
-        // Capture authored offsets before the first movement/animation update.
-        EnsureInitialized();
-    }
+    private void Start() => EnsureInitialized();
 
     private void Update()
     {
-        if (!useLateUpdate)
-            Simulate(FrameDeltaTime());
-    }
-
-    private void LateUpdate()
-    {
-        if (useLateUpdate)
-            Simulate(FrameDeltaTime());
-    }
-
-    private float FrameDeltaTime()
-    {
-        return animator != null && animator.updateMode == AnimatorUpdateMode.UnscaledTime
+        // PlayerController publishes the new pose at -100. Normal animation and
+        // Animation Rigging consume these targets later in this same frame.
+        if (!EnsureInitialized()) return;
+        float dt = animator != null && animator.updateMode == AnimatorUpdateMode.UnscaledTime
             ? Time.unscaledDeltaTime : Time.deltaTime;
+        if (dt > 0f) Simulate(dt);
     }
 
-    /// <summary>Finds existing constraints; never reparents or rebuilds the rig.</summary>
-    [ContextMenu("Find IK legs")]
-    public void FindIKLegs()
+    private void ResolveReferences()
     {
-        if (Application.isPlaying && IsInitialized)
-            return;
-
-        var root = ResolveReferences();
-
-        var constraints = root.GetComponentsInChildren<TwoBoneIKConstraint>(true);
-        Array.Sort(constraints, (first, second) => LegIndex(first.name).CompareTo(LegIndex(second.name)));
-        legGroups = new List<LegGroup>(constraints.Length);
-        for (var index = 0; index < constraints.Length; index++)
-            legGroups.Add(new LegGroup { legs = new List<TwoBoneIKConstraint> { constraints[index] } });
-        legacyLegs = Array.Empty<LegacyLeg>();
-    }
-
-    private Transform ResolveReferences()
-    {
-        if (movementController == null)
-            movementController = GetComponentInParent<PlayerController>();
-        if (animator == null)
-            animator = GetComponentInParent<Animator>() ?? GetComponentInChildren<Animator>();
-        var root = animator != null ? animator.transform : transform;
-        if (selfCollisionRoot == null)
-            selfCollisionRoot = root;
-        if (master == null)
+        if (animator == null) animator = GetComponentInParent<Animator>() ?? GetComponentInChildren<Animator>();
+        var root = selfCollisionRoot != null ? selfCollisionRoot : animator != null ? animator.transform : transform;
+        if (selfCollisionRoot == null) selfCollisionRoot = root;
+        if (master == null && root != null)
         {
             foreach (var child in root.GetComponentsInChildren<Transform>(true))
                 if (child.name == "SpiderMaster")
@@ -236,52 +174,89 @@ public sealed class SpiderLegController : MonoBehaviour
                     break;
                 }
         }
+    }
 
-        return root;
+    private void MigrateLegacyLegs()
+    {
+        if (legacyLegs == null || legacyLegs.Length == 0) return;
+        if (legGroups == null || legGroups.Count == 0)
+        {
+            var converted = new SortedDictionary<int, LegGroup>();
+            foreach (var legacy in legacyLegs)
+            {
+                if (legacy == null) continue;
+                int index = Mathf.Max(0, legacy.stepGroup);
+                if (!converted.TryGetValue(index, out var group))
+                    converted.Add(index, group = new LegGroup());
+                group.legs.Add(legacy.ik);
+            }
+            legGroups = new List<LegGroup>(converted.Values);
+        }
+        legacyLegs = Array.Empty<LegacyLeg>();
+    }
+
+    /// <summary>Populates the Inspector with the spider's existing Two Bone IK constraints.</summary>
+    [ContextMenu("Find IK legs")]
+    public void FindIKLegs()
+    {
+        if (Application.isPlaying && IsInitialized) return;
+        ResolveReferences();
+        var root = animator != null ? animator.transform : transform;
+        var constraints = root.GetComponentsInChildren<TwoBoneIKConstraint>(true);
+        Array.Sort(constraints, (a, b) => CompareLegNames(a.name, b.name));
+        legGroups = new List<LegGroup>();
+        for (int i = 0; i < constraints.Length; i++)
+            legGroups.Add(new LegGroup { legs = new List<TwoBoneIKConstraint> { constraints[i] } });
+        legacyLegs = Array.Empty<LegacyLeg>();
+    }
+
+    private static int CompareLegNames(string a, string b)
+    {
+        int first = LegIndex(a), second = LegIndex(b);
+        int order = first.CompareTo(second);
+        return order != 0 ? order : string.CompareOrdinal(a, b);
     }
 
     private static int LegIndex(string name)
     {
-        var separator = name.LastIndexOf('_');
-        return separator >= 0 && int.TryParse(name.Substring(separator + 1), out var number)
-            ? number : int.MaxValue;
+        int separator = name.LastIndexOf('_');
+        return separator >= 0 && int.TryParse(name.Substring(separator + 1), out int number) ? number : int.MaxValue;
     }
 
     private bool EnsureInitialized()
     {
-        if (states != null)
-            return master != null;
-        if (initializationFailed)
-            return false;
+        if (states != null) return master != null;
+        if (initializationFailed) return false;
         ResolveReferences();
         MigrateLegacyLegs();
-        if (legGroups == null || legGroups.Count == 0)
-            FindIKLegs();
-        if (master == null)
-            return FailInitialization("Assign SpiderMaster.");
+        if (master == null) return Fail("Assign the unanimated SpiderMaster transform.");
+        if (legGroups == null || legGroups.Count == 0) FindIKLegs();
 
         var targets = new HashSet<Transform>();
-        var result = new List<LegState>();
-        var groupedResult = new List<LegState[]>();
-        for (var groupIndex = 0; groupIndex < legGroups.Count; groupIndex++)
+        var flat = new List<LegState>();
+        var grouped = new List<GaitGroup>();
+        longestLeg = 0f;
+        for (int groupIndex = 0; groupIndex < legGroups.Count; groupIndex++)
         {
             var group = legGroups[groupIndex];
-            if (group == null || group.legs == null || group.legs.Count == 0)
-                continue;
-
-            var groupStates = new LegState[group.legs.Count];
-            for (var legIndex = 0; legIndex < group.legs.Count; legIndex++)
+            if (group == null || group.legs == null || group.legs.Count == 0) continue;
+            var groupStates = new List<LegState>();
+            for (int legIndex = 0; legIndex < group.legs.Count; legIndex++)
             {
                 var ik = group.legs[legIndex];
-                var label = $"Group {groupIndex}, leg {legIndex}";
-                if (ik == null || !ik.IsValid())
-                    return FailInitialization($"{label}: assign a valid Root / Mid / Tip / Target chain.");
+                string label = $"Group {groupIndex}, leg {legIndex}";
+                if (ik == null || !ik.IsValid()) return Fail($"{label}: assign a valid Two Bone IK Root / Mid / Tip / Target chain.");
                 var data = ik.data;
-                if (!targets.Add(data.target) || data.target.IsChildOf(data.root) || data.target.IsChildOf(master) || master.IsChildOf(data.root))
-                    return FailInitialization($"{label}: targets must be unique and outside the leg skeleton; master must be independent.");
-                var reach = Vector3.Distance(data.root.position, data.mid.position) + Vector3.Distance(data.mid.position, data.tip.position);
-                if (reach < 0.001f || (data.hint != null && data.hint.IsChildOf(data.root)))
-                    return FailInitialization($"{label}: zero-length chain or Hint inside the leg skeleton.");
+                if (!targets.Add(data.target) || data.target.IsChildOf(data.root) || master.IsChildOf(data.target) || master.IsChildOf(data.root))
+                    return Fail($"{label}: use a unique target outside the skeleton, and keep SpiderMaster independent of leg bones.");
+                if (data.maintainTargetPositionOffset) return Fail($"{label}: turn off Maintain Target Position Offset for surface placement.");
+
+                float upper = Vector3.Distance(data.root.position, data.mid.position);
+                float lower = Vector3.Distance(data.mid.position, data.tip.position);
+                float reach = upper + lower;
+                if (upper < 0.001f || lower < 0.001f || (data.hint != null && data.hint.IsChildOf(data.root)))
+                    return Fail($"{label}: check the bone lengths and place the Hint outside the leg skeleton.");
+
                 var state = new LegState
                 {
                     ik = ik,
@@ -289,675 +264,374 @@ public sealed class SpiderLegController : MonoBehaviour
                     hint = data.hint,
                     hip = data.root,
                     homeLocal = master.InverseTransformPoint(data.target.position),
+                    restRotation = Quaternion.Inverse(master.rotation) * data.target.rotation,
                     hintLocal = data.hint != null ? master.InverseTransformPoint(data.hint.position) : Vector3.zero,
-                    // A disabled rotation channel may have a target whose axes differ
-                    // from the tip. Calibrate from the visible foot before enabling it.
-                    rotationOffset = Quaternion.Inverse(SurfaceFrame(SurfaceUp)) *
-                        (data.targetRotationWeight > 0f || data.maintainTargetRotationOffset
-                            ? data.target.rotation : data.tip.rotation),
                     originalRotationWeight = data.targetRotationWeight,
-                    reach = reach,
-                    footPosition = data.target.position
+                    chain = new SpiderFootProbe.Chain
+                    {
+                        upper = upper,
+                        lower = lower,
+                        minReach = Mathf.Abs(upper - lower) + Mathf.Min(upper, lower) * 0.02f
+                    }
                 };
-                groupStates[legIndex] = state;
-                result.Add(state);
+                groupStates.Add(state);
+                flat.Add(state);
+                longestLeg = Mathf.Max(longestLeg, reach);
             }
-            groupedResult.Add(groupStates);
+            if (groupStates.Count > 0) grouped.Add(new GaitGroup { legs = groupStates.ToArray() });
         }
-        if (result.Count == 0)
-            return FailInitialization("Assign at least one IK leg inside a group (Find IK legs).");
 
-        states = result.ToArray();
-        groups = groupedResult.ToArray();
-        foreach (var state in states)
-            maxLegReach = Mathf.Max(maxLegReach, state.reach);
-        SetFootRotationWeights(true);
+        if (flat.Count == 0) return Fail("Assign at least one valid Two Bone IK constraint to a leg group.");
+        states = flat.ToArray();
+        groups = grouped.ToArray();
         ResetFootPlacement();
         return true;
     }
 
-    private bool FailInitialization(string message)
+    private bool Fail(string message)
     {
         initializationFailed = true;
         Debug.LogError($"{nameof(SpiderLegController)}: {message}", this);
         return false;
     }
 
-    /// <summary>Replants using the original stance, including after a teleport. Does not recapture offsets.</summary>
+    /// <summary>Replants the feet at the current pose, for example after a teleport.</summary>
     [ContextMenu("Reset foot placement (Play Mode)")]
     public void ResetFootPlacement()
     {
+        if (!Application.isPlaying || !isActiveAndEnabled) return;
         if (states == null)
         {
-            initializationFailed = false;
             EnsureInitialized();
             return;
         }
-        if (master == null)
-            return;
-
-        foreach (var state in states)
-        {
-            var home = master.TransformPoint(state.homeLocal);
-            state.hasCandidate = TryFindFoothold(home, Vector3.zero, state, out state.candidate);
-            if (state.hasCandidate)
-                PlantFoot(state, state.candidate);
-            else if (TryFindCloserContact(state, state.planted, out var contact))
-                PlantFoot(state, contact);
-            else if (state.planted.IsValid)
-                state.footPosition = FootPoint(state.planted);
-            state.stepping = false;
-            state.hasCandidate = false;
-            state.velocity = Vector3.zero;
-            RecordMotionReference(state);
-            ApplyTargets(state);
-        }
-        previousMasterPosition = master.position;
-        activeGroup = -1;
-        nextGroupIndex = 0;
-        stepProgress = 0f;
+        UpdateProbe();
+        nextGroup = 0;
         SteppingLegCount = 0;
-        replantOnNextTick = false;
+        foreach (var group in groups) group.moving = false;
+        foreach (var leg in states) leg.planted = leg.landing = default;
+        foreach (var leg in states)
+        {
+            UpdateChain(leg);
+            leg.lead = Vector3.zero;
+            leg.candidate = probe.Find(leg.chain, leg.home);
+            Plant(leg, SpaceContact(leg, leg.candidate));
+            ApplyTarget(leg, 0f, 0f);
+        }
     }
 
-    private void Simulate(float deltaTime)
+    private void Simulate(float dt)
     {
-        if (!float.IsFinite(deltaTime) || deltaTime <= 0f || !EnsureInitialized())
-            return;
-        // A displacement larger than the legs can span is a teleport, not a stride.
-        if (replantOnNextTick || (master.position - previousMasterPosition).sqrMagnitude > maxLegReach * maxLegReach * 4f)
+        if ((master.position - previousPosition).sqrMagnitude > longestLeg * longestLeg ||
+            Quaternion.Angle(previousRotation, master.rotation) > 70f)
+        {
             ResetFootPlacement();
-
-        previousMasterPosition = master.position;
-        var maxSpeed = 0f;
-        var maxAngularSpeed = 0f;
-        foreach (var state in states)
-        {
-            if (state.target == null)
-                continue;
-
-            var home = master.TransformPoint(state.homeLocal);
-            var support = state.stepping ? state.takeoff : state.planted;
-            var supportMovement = support.IsValid ? FootPoint(support) - state.previousSupportPosition : Vector3.zero;
-            // Body bounce on uneven ground must not accelerate the gait.
-            var motion = (home - state.previousHomePosition - supportMovement) / deltaTime;
-            state.velocity = Vector3.ProjectOnPlane(motion, SurfaceUp);
-            maxSpeed = Mathf.Max(maxSpeed, state.velocity.magnitude);
-            maxAngularSpeed = Mathf.Max(maxAngularSpeed,
-                Quaternion.Angle(state.previousBodyRotation, BodyRotationOnSupport(support)) / deltaTime);
-            if (!state.stepping && state.planted.IsValid)
-                state.footPosition = FootPoint(state.planted);
+            return;
         }
 
-        var stride = Mathf.Max(0.01f, stepDistance);
-        var duration = Mathf.Max(0.01f, stepDuration);
-        if (maxSpeed > 0f)
-            duration = Mathf.Min(duration, stride / maxSpeed / groups.Length);
-        if (maxAngularSpeed > 0f)
-            duration = Mathf.Min(duration, Mathf.Max(1f, stepAngle) / maxAngularSpeed / groups.Length);
-
-        // Place feet ahead by half a cycle's travel, using the same distance budget as the cadence.
-        var leadTime = duration * groups.Length * 0.5f;
-        foreach (var state in states)
+        UpdateProbe();
+        float speed = 0f;
+        foreach (var leg in states)
         {
-            state.hasCandidate = false;
-            if (state.target == null)
-                continue;
+            UpdateChain(leg);
+            // Measure travel in support space, including each leg's share of a turn.
+            // Sample at body height so tilting around the capsule centre as we climb
+            // a riser does not look like a sudden burst of forward speed.
+            var previous = leg.previousSupport != null
+                ? leg.previousSupport.TransformPoint(leg.previousStridePoint) : leg.previousStridePoint;
+            var velocity = Vector3.ProjectOnPlane(leg.stridePoint - previous, master.up) / dt;
+            speed = Mathf.Max(speed, velocity.magnitude);
+            leg.lead = Vector3.ClampMagnitude(velocity * predictionTime, strideLead);
+            leg.candidate = probe.Find(leg.chain, leg.home + leg.lead);
+            if (!leg.candidate.Valid && leg.lead.sqrMagnitude > 0.0001f)
+                leg.candidate = probe.Find(leg.chain, leg.home);
 
-            var home = master.TransformPoint(state.homeLocal);
-            var lead = Vector3.ClampMagnitude(state.velocity * leadTime, stride * 0.5f);
-            state.hasCandidate = TryFindFoothold(home, lead, state, out state.candidate);
-            if (state.stepping)
-            {
-                // Hold the chosen surface through the swing. New probe hits on a stair
-                // must not pull a foot between different landing points every frame.
-                if (!IsReachableContact(state.landing, state))
-                {
-                    if (state.hasCandidate)
-                        state.landing = state.candidate;
-                    else if (TryFindCloserContact(state, state.landing, out var landing))
-                        state.landing = landing;
-                }
-                continue;
-            }
-
-            // A planted foot stays at its actual contact regardless of body tilt or
-            // missing candidates. Only an unreachable contact needs immediate correction.
-            if (!IsReachableContact(state.planted, state) &&
-                TryFindCloserContact(state, state.planted, out var replacement))
-                PlantFoot(state, replacement);
+            if (leg.landing.Valid) continue;
+            // A missing support or an obstructed shin must not wait for its turn.
+            if (!probe.CanKeep(leg.chain, leg.planted))
+                Plant(leg, SpaceContact(leg, probe.Recover(leg.chain, leg.planted, leg.candidate)));
+            leg.urgency = StepUrgency(leg);
         }
 
-        // Carry unused frame time into the next group, even when a whole cycle fits in one frame.
-        var remainingTime = deltaTime;
-        for (var iteration = 0; iteration <= groups.Length && remainingTime > 0f; iteration++)
-        {
-            if (activeGroup < 0 && !TryStartGroup(stride))
-                break;
-
-            var timeToFinish = (1f - stepProgress) * duration;
-            var time = Mathf.Min(remainingTime, timeToFinish);
-            stepProgress = remainingTime >= timeToFinish ? 1f : stepProgress + time / duration;
-            AdvanceGroup();
-            remainingTime = Mathf.Max(0f, remainingTime - time);
-            if (SteppingLegCount > 0)
-                break;
-
-            nextGroupIndex = (activeGroup + 1) % groups.Length;
-            activeGroup = -1;
-        }
-
-        // World positions are rewritten even if an ancestor of LegTargets moves.
-        // Hints follow the body, while planted foot targets stay on the ground.
-        foreach (var state in states)
-        {
-            ApplyTargets(state);
-            RecordMotionReference(state);
-        }
-    }
-
-    private bool TryStartGroup(float stride)
-    {
-        var group = -1;
-        var urgency = 1f;
-        for (var offset = 0; offset < groups.Length; offset++)
-        {
-            var index = (nextGroupIndex + offset) % groups.Length;
-            var groupUrgency = GroupStepUrgency(index, stride);
-            if (groupUrgency < urgency || (group >= 0 && groupUrgency == urgency))
-                continue;
-
-            group = index;
-            urgency = groupUrgency;
-        }
-        if (group < 0)
-            return false;
+        int slots = Mathf.Clamp(maxMovingGroups, 1, Mathf.Max(1, groups.Length - 1));
+        // Budget the entire gait cycle in distance, including the fastest turning foot.
+        float stride = stepDistance + Mathf.Min(speed * predictionTime, strideLead);
+        float duration = Mathf.Min(stepDuration, stride * slots / (groups.Length * Mathf.Max(speed, 0.001f)));
+        float advance = dt / Mathf.Max(duration, 0.001f);
+        ScheduleGroups(slots, advance);
 
         SteppingLegCount = 0;
-        stepProgress = 0f;
-        foreach (var state in groups[group])
+        float maxTravel = 1.5f * stepSpeed * dt;
+        foreach (var group in groups)
         {
-            if (!CanStartStep(state, stride))
-                continue;
-            state.takeoff = state.planted;
-            state.takeoffPosition = state.footPosition;
-            state.landing = state.candidate;
-            state.stepping = true;
-            SteppingLegCount++;
+            if (group.moving) AdvanceGroup(group, duration, dt, maxTravel);
+            foreach (var leg in group.legs) ApplyTarget(leg, group.progress, maxTravel);
         }
-        activeGroup = group;
-        return true;
     }
 
-    private float GroupStepUrgency(int group, float stride)
+    private void UpdateProbe()
     {
-        var urgency = 0f;
-        foreach (var state in groups[group])
-            if (CanStartStep(state, stride))
-                urgency = Mathf.Max(urgency, StepUrgency(state, stride));
+        previousPosition = master.position;
+        previousRotation = master.rotation;
+        probe.Configure(master, selfCollisionRoot, groundLayers.value, probeHeight, probeDepth,
+            footRadius, footOffset, maxGroundAngle, edgeSearchDepth, edgeSearchSamples, preventLegsThroughGeometry);
+    }
+
+    private void UpdateChain(LegState leg)
+    {
+        leg.home = master.TransformPoint(leg.homeLocal);
+        leg.stridePoint = master.position + Vector3.ProjectOnPlane(leg.home - master.position, master.up);
+        leg.chain.hip = leg.hip.position;
+        leg.chain.hint = leg.hint != null ? master.TransformPoint(leg.hintLocal) : leg.ik.data.mid.position;
+        leg.chain.maxReach = Mathf.Max(leg.chain.minReach, (leg.chain.upper + leg.chain.lower) * reachLimit);
+        if (leg.hint != null) leg.hint.position = leg.chain.hint;
+        leg.ik.data.targetRotationWeight = footRotationWeight;
+    }
+
+    private float StepUrgency(LegState leg)
+    {
+        if (!leg.planted.Valid || !leg.candidate.Valid) return 0f;
+        var planted = leg.planted.Position(footOffset);
+        var destination = leg.candidate.Position(footOffset);
+        float distance = Vector3.Distance(planted, destination);
+        // On a rail the closest available point can stay far from the authored
+        // stance. Do not keep lifting a foot onto the same spot.
+        if (distance < Mathf.Min(0.025f, stepDistance * 0.25f)) return 0f;
+        var frame = leg.planted.surface.transform.rotation * leg.plantedFrame;
+        float turn = Quaternion.Angle(frame, master.rotation);
+        float slope = Vector3.Angle(leg.planted.Normal, leg.candidate.Normal);
+        // Changing faces at a sharp edge can request a step after only a few mm
+        // of travel. Do not let the large normal change starve the trailing legs.
+        float angular = Mathf.Max(turn, slope) / stepAngle;
+        float urgency = Mathf.Max(distance / stepDistance, Mathf.Min(1.5f, angular));
+        float length = Vector3.Distance(planted, leg.chain.hip);
+        if (Vector3.Distance(leg.chain.hip, destination) + footRadius < length)
+        {
+            float reserve = leg.chain.maxReach - length;
+            if (reserve < stepDistance)
+                urgency += 3f * (1f - reserve / stepDistance);
+        }
         return urgency;
     }
 
-    private bool CanStartStep(LegState state, float stride)
+    private void ScheduleGroups(int slots, float advance)
     {
-        if (state.target == null || !state.hasCandidate || !IsReachableContact(state.candidate, state))
-            return false;
-        if (!state.planted.IsValid)
-            return true;
-
-        // Other legs in the group may already be well placed. Avoid lifting them for
-        // an insignificant correction when only one member actually needs a step.
-        var minCorrection = Mathf.Max(0.005f, Mathf.Min(stride * 0.25f, footRadius * 0.5f));
-        return (FootPoint(state.candidate) - state.footPosition).sqrMagnitude > minCorrection * minCorrection;
-    }
-
-    private float StepUrgency(LegState state, float stride)
-    {
-        if (!state.planted.IsValid)
-            return 2f;
-
-        var home = master.TransformPoint(state.homeLocal);
-        var destination = state.hasCandidate ? FootPoint(state.candidate) : home;
-        var hip = state.hip.position;
-        // Leave extension reserve. If terrain requires a longer resting stance, allow it
-        // without endlessly stepping back onto the very same point.
-        var comfortableReach = Mathf.Min(state.reach * 0.99f,
-            Mathf.Max(state.reach * 0.9f, Vector3.Distance(hip, destination) + state.reach * 0.02f));
-        // Measure movement of the stance, not movement of raycast hits. A candidate
-        // jumping between a high and low tread cannot trigger a new step on its own.
-        var plantedHome = state.planted.collider.transform.TransformPoint(state.plantedHomeLocal);
-        var distance = Vector3.ProjectOnPlane(home - plantedHome, state.planted.Normal).magnitude / stride;
-        var hipDistance = Vector3.Distance(state.footPosition, hip);
-        var extension = hipDistance > Vector3.Distance(hip, destination) + state.reach * 0.01f
-            ? hipDistance / comfortableReach : 0f;
-        var rotation = Quaternion.Angle(state.plantedBodyRotation, BodyRotationOnSupport(state.planted)) / Mathf.Max(1f, stepAngle);
-        return Mathf.Max(Mathf.Max(distance, extension), rotation);
-    }
-
-    private void AdvanceGroup()
-    {
-        SteppingLegCount = 0;
-        foreach (var state in groups[activeGroup])
+        int moving = 0;
+        float youngest = 1f;
+        foreach (var group in groups)
         {
-            if (!state.stepping)
-                continue;
-            if (state.target == null)
+            if (!group.moving) continue;
+            moving++;
+            youngest = Mathf.Min(youngest, group.progress);
+        }
+        while (moving < slots)
+        {
+            int chosen = -1;
+            float priority = 0f;
+            for (int i = 0; i < groups.Length; i++)
             {
-                state.stepping = false;
-                continue;
-            }
-            if (!IsReachableContact(state.landing, state))
-            {
-                if (IsReachableContact(state.takeoff, state))
-                    state.landing = state.takeoff;
-                else
+                int index = (nextGroup + i) % groups.Length;
+                if (groups[index].moving) continue;
+                foreach (var leg in groups[index].legs)
                 {
-                    // Do not finish at an invented point in space. Keep the last real
-                    // contact and retry the surface search on the next simulation tick.
-                    if (state.planted.IsValid)
-                        state.footPosition = FootPoint(state.planted);
-                    state.stepping = false;
-                    continue;
+                    if (leg.urgency < 1f || leg.urgency <= priority + 0.001f) continue;
+                    priority = leg.urgency;
+                    chosen = index;
                 }
             }
-            var destination = FootPoint(state.landing);
-            var t = stepProgress;
-            var start = state.takeoff.IsValid ? FootPoint(state.takeoff) : state.takeoffPosition;
-            state.footPosition = Vector3.Lerp(start, destination, t * t * (3f - 2f * t))
-                + SurfaceUp * (4f * stepHeight * t * (1f - t));
-            if (t >= 1f)
-                PlantFoot(state, state.landing);
-            else
+            if (chosen < 0) break;
+            // Stagger lifts when there is time. Large corrections take priority.
+            if (youngest + advance * 0.5f < 1f / slots && priority < 1.6f) break;
+            var group = groups[chosen];
+            group.progress = 0f;
+            group.moving = true;
+            foreach (var leg in group.legs) leg.landing = leg.candidate;
+            nextGroup = (chosen + 1) % groups.Length;
+            youngest = 0f;
+            moving++;
+        }
+    }
+
+    private void AdvanceGroup(GaitGroup group, float duration, float dt, float maxTravel)
+    {
+        // Give the whole group enough time for the longest stride.
+        foreach (var leg in group.legs)
+        {
+            if (!leg.planted.Valid || !leg.landing.Valid) continue;
+            float distance = Vector3.Distance(leg.planted.Position(footOffset), leg.landing.Position(footOffset));
+            duration = Mathf.Max(duration, distance / stepSpeed);
+        }
+        group.progress += dt / duration;
+        bool arrived = group.progress >= 1f;
+        foreach (var leg in group.legs)
+        {
+            UpdateLanding(leg, group.progress);
+            // A late change of foothold may require extra travel. Bound this extension
+            // so an obstacle or a fast platform cannot stall the rest of the gait.
+            if (arrived && group.progress < 1.5f && leg.landing.Valid &&
+                Vector3.Distance(PreviousFoot(leg), leg.landing.Position(footOffset)) > maxTravel)
+                arrived = false;
+        }
+        if (!arrived) return;
+        foreach (var leg in group.legs)
+            if (leg.landing.Valid) Plant(leg, leg.landing);
+        group.moving = false;
+    }
+
+    private void UpdateLanding(LegState leg, float progress)
+    {
+        // Allow small course corrections on the ascent. Switching to a different
+        // stair halfway through the swing would move the foot an entire riser at once.
+        if (!probe.CanKeep(leg.chain, leg.landing))
+            leg.landing = probe.Recover(leg.chain, leg.landing, leg.candidate);
+        else if (progress < 0.65f && leg.candidate.Valid &&
+            Vector3.Distance(leg.landing.Position(footOffset), leg.candidate.Position(footOffset)) < stepDistance)
+            leg.landing = leg.candidate;
+        leg.landing = SpaceContact(leg, leg.landing);
+        if (leg.landing.Valid && !leg.planted.Valid)
+            Plant(leg, leg.landing);
+        else if (!leg.landing.Valid && !probe.CanKeep(leg.chain, leg.planted))
+            Plant(leg, default);
+    }
+
+    private Contact SpaceContact(LegState leg, Contact contact)
+    {
+        if (footSpacing <= 0f || !contact.Valid) return contact;
+        occupied.Clear();
+        foreach (var other in states)
+        {
+            if (other == leg) continue;
+            var reserved = other.landing.Valid ? other.landing : other.planted;
+            if (reserved.Valid) occupied.Add(reserved.Position(footOffset));
+        }
+        return probe.Separate(leg.chain, contact, leg.home + leg.lead, occupied, footSpacing);
+    }
+
+    private void Plant(LegState leg, Contact contact)
+    {
+        leg.planted = contact;
+        leg.landing = default;
+        if (contact.Valid) leg.plantedFrame = Quaternion.Inverse(contact.surface.transform.rotation) * master.rotation;
+    }
+
+    private static Vector3 PreviousFoot(LegState leg)
+    {
+        return leg.previousSupport != null ? leg.previousSupport.TransformPoint(leg.previousFoot) : leg.previousFoot;
+    }
+
+    private void ApplyTarget(LegState leg, float progress, float maxTravel)
+    {
+        var point = leg.home;
+        var frame = master.rotation;
+        Transform support = null;
+        if (leg.planted.Valid)
+        {
+            support = leg.planted.surface.transform;
+            point = leg.planted.Position(footOffset);
+            var normal = leg.planted.Normal;
+            frame = support.rotation * leg.plantedFrame;
+            frame = Quaternion.FromToRotation(frame * Vector3.up, normal) * frame;
+            if (leg.landing.Valid)
             {
-                // Only the airborne part of a normal step may be constrained in space.
-                // Planted positions and landing points always remain on their colliders.
-                state.footPosition = ClampToReach(state.footPosition, state);
                 SteppingLegCount++;
-            }
-        }
-    }
-
-    private void RecordMotionReference(LegState state)
-    {
-        state.previousHomePosition = master.TransformPoint(state.homeLocal);
-        var support = state.stepping ? state.takeoff : state.planted;
-        state.previousSupportPosition = support.IsValid ? FootPoint(support) : Vector3.zero;
-        state.previousBodyRotation = BodyRotationOnSupport(support);
-    }
-
-    private Quaternion BodyRotationOnSupport(Contact support)
-    {
-        // The frame's up axis is fixed to the contact. Only a change of heading along
-        // that surface counts towards Step Angle, rather than every body tilt.
-        var rotation = SurfaceFrame(support.IsValid ? support.Normal : SurfaceUp);
-        return support.IsValid ? Quaternion.Inverse(support.collider.transform.rotation) * rotation : rotation;
-    }
-
-    private Vector3 ClampToReach(Vector3 point, LegState state)
-    {
-        var hip = state.hip.position;
-        return hip + Vector3.ClampMagnitude(point - hip, state.reach * 0.99f);
-    }
-
-    private void PlantFoot(LegState state, Contact contact)
-    {
-        state.planted = contact;
-        state.footPosition = FootPoint(contact);
-        state.plantedHomeLocal = contact.collider.transform.InverseTransformPoint(master.TransformPoint(state.homeLocal));
-        state.plantedBodyRotation = BodyRotationOnSupport(contact);
-        state.stepping = false;
-    }
-
-    private bool IsReachableContact(Contact contact, LegState state)
-    {
-        var reach = state.reach * 0.99f;
-        return contact.IsValid &&
-            (FootPoint(contact) - state.hip.position).sqrMagnitude <= reach * reach;
-    }
-
-    private void ApplyTargets(LegState state)
-    {
-        if (state.target != null)
-        {
-            var normal = state.planted.IsValid ? state.planted.Normal : SurfaceUp;
-            if (state.stepping && state.landing.IsValid)
-            {
-                var startNormal = state.takeoff.IsValid ? state.takeoff.Normal : normal;
-                var t = stepProgress * stepProgress * (3f - 2f * stepProgress);
-                normal = Vector3.Slerp(startNormal, state.landing.Normal, t).normalized;
-            }
-            state.target.SetPositionAndRotation(state.footPosition, SurfaceFrame(normal) * state.rotationOffset);
-        }
-        if (state.hint != null)
-            state.hint.position = master.TransformPoint(state.hintLocal);
-    }
-
-    private Quaternion SurfaceFrame(Vector3 normal)
-    {
-        var up = SurfaceUp;
-        var forward = Vector3.ProjectOnPlane(master.forward, up);
-        if (forward.sqrMagnitude < 0.0001f)
-            forward = Vector3.Cross(master.right, up);
-        forward.Normalize();
-        // Removing the body's tilt before applying the contact normal preserves heading
-        // and the authored axes of each foot on floors, walls and ceilings alike.
-        var alignment = Vector3.Dot(up, normal) < -0.9999f
-            ? Quaternion.AngleAxis(180f, forward)
-            : Quaternion.FromToRotation(up, normal);
-        return alignment * Quaternion.LookRotation(forward, up);
-    }
-
-    private void SetFootRotationWeights(bool active)
-    {
-        if (states == null)
-            return;
-        foreach (var state in states)
-        {
-            if (state.ik == null)
-                continue;
-            var data = state.ik.data;
-            data.targetRotationWeight = active ? 1f : state.originalRotationWeight;
-            state.ik.data = data;
-        }
-    }
-
-    private Vector3 FootPoint(Contact contact)
-    {
-        return contact.Point + contact.Normal * footOffset;
-    }
-
-    private bool TryFindFoothold(Vector3 home, Vector3 lead, LegState state, out Contact contact)
-    {
-        if (TryFindGround(home + lead, state, out contact) ||
-            (lead.sqrMagnitude > 0f && TryFindGround(home, state, out contact)))
-            return true;
-
-        // At a tread or wall corner, the authored stance may be over empty space
-        // or blocked by an unreachable surface. Search towards the hip before giving up.
-        var stance = Vector3.ProjectOnPlane(home - state.hip.position, SurfaceUp);
-        for (var index = 1; index <= 4; index++)
-            if (TryFindGround(home - stance * (index * 0.25f), state, out contact))
-                return true;
-        return false;
-    }
-
-    private bool TryFindCloserContact(LegState state, Contact previous, out Contact contact)
-    {
-        var preferred = previous.IsValid ? FootPoint(previous) : state.footPosition;
-        contact = state.hasCandidate && IsReachableContact(state.candidate, state) ? state.candidate : default;
-        var nearest = contact.IsValid ? (FootPoint(contact) - preferred).sqrMagnitude : float.PositiveInfinity;
-        // Check the old surface's plane as well as the new body frame. During a floor /
-        // wall transition the old surface can still provide the closest reachable support.
-        if (previous.IsValid)
-            SearchReachableSurface(state, preferred, previous.Normal, ref nearest, ref contact);
-        if (!previous.IsValid || Vector3.Dot(previous.Normal, SurfaceUp) < 0.999f)
-            SearchReachableSurface(state, preferred, SurfaceUp, ref nearest, ref contact);
-        return contact.IsValid;
-    }
-
-    private void SearchReachableSurface(LegState state, Vector3 preferred, Vector3 up,
-        ref float nearest, ref Contact contact)
-    {
-        var hip = state.hip.position;
-        var reach = state.reach * 0.99f;
-        var height = Vector3.Dot(hip - preferred, up);
-        var lateralReach = Mathf.Sqrt(Mathf.Max(0f, reach * reach - height * height));
-        // Project only the search location, then probe the real geometry. Never use a
-        // point clamped to the reach sphere itself as a planted target.
-        var lateral = Vector3.ClampMagnitude(Vector3.ProjectOnPlane(preferred - hip, up), lateralReach * 0.995f);
-        for (var index = 0; index <= 4; index++)
-            FindReachableSurfaceAt(hip + lateral * (1f - index * 0.25f), up, preferred, state, ref nearest, ref contact);
-
-        var right = Vector3.Cross(up, Mathf.Abs(up.y) < 0.99f ? Vector3.up : Vector3.forward).normalized;
-        var forward = Vector3.Cross(right, up);
-        // Search the whole reachable footprint for separate stair treads and ledges.
-        // Compare all hits with the old foot position so the smallest correction wins.
-        for (var ring = 1; ring <= 3; ring++)
-            for (var index = 0; index < 8; index++)
-            {
-                var angle = index * (Mathf.PI * 0.25f);
-                var sample = hip + (right * Mathf.Cos(angle) + forward * Mathf.Sin(angle)) * (reach * ring * 0.3f);
-                FindReachableSurfaceAt(sample, up, preferred, state, ref nearest, ref contact);
-            }
-    }
-
-    private void FindReachableSurfaceAt(Vector3 sample, Vector3 up, Vector3 preferred, LegState state,
-        ref float nearest, ref Contact contact)
-    {
-        var reach = state.reach * 0.99f;
-        if (!TryFindGround(sample, up, reach + footOffset, reach + footOffset, state, out var candidate))
-            return;
-        var distance = (FootPoint(candidate) - preferred).sqrMagnitude;
-        if (distance >= nearest)
-            return;
-        nearest = distance;
-        contact = candidate;
-    }
-
-    private bool TryFindGround(Vector3 home, LegState state, out Contact contact)
-    {
-        return TryFindGround(home, SurfaceUp, probeHeight, probeDepth, state, out contact);
-    }
-
-    private bool TryFindGround(Vector3 home, Vector3 up, float height, float depth, LegState state, out Contact contact)
-    {
-        var radius = Mathf.Max(0f, footRadius);
-        var nearest = float.PositiveInfinity;
-        var nearestHit = default(RaycastHit);
-        FindGroundAt(home, home, radius, up, height, depth, state, ref nearest, ref nearestHit);
-
-        if (radius > 0f)
-        {
-            // Start above the probe range so the sphere does not already overlap the ground.
-            var origin = home + up * (height + radius);
-            var distance = height + depth + radius;
-            var count = Physics.SphereCastNonAlloc(origin, radius, -up, sphereHits, distance,
-                groundLayers, QueryTriggerInteraction.Ignore);
-            var results = count == sphereHits.Length
-                ? Physics.SphereCastAll(origin, radius, -up, distance, groundLayers, QueryTriggerInteraction.Ignore)
-                : sphereHits;
-            if (results != sphereHits)
-                count = results.Length;
-
-            for (var index = 0; index < count; index++)
-            {
-                var hit = results[index];
-                if (hit.collider == null || hit.distance <= 0f || IsSelfCollider(hit.collider))
-                    continue;
-
-                var sample = home + Vector3.ProjectOnPlane(hit.point - home, up);
-                FindGroundAt(sample, home, radius, up, height, depth, state, ref nearest, ref nearestHit);
-
-                // Sphere casts report a rounded normal at edges. Probe just inside the edge
-                // to recover the actual surface normal and keep a wall from becoming a foothold.
-                var inward = Vector3.ProjectOnPlane(-hit.normal, up).normalized;
-                if (inward.sqrMagnitude > 0f)
-                {
-                    sample += inward * Mathf.Min(0.002f, radius * 0.02f);
-                    FindGroundAt(sample, home, radius, up, height, depth, state, ref nearest, ref nearestHit);
-                }
+                var end = leg.landing.Position(footOffset);
+                var endNormal = leg.landing.Normal;
+                point = Swing(leg, point, end, normal, endNormal, Mathf.Min(1f, progress), maxTravel);
+                var endFrame = Quaternion.FromToRotation(master.up, endNormal) * master.rotation;
+                frame = Quaternion.Slerp(frame, endFrame, Mathf.SmoothStep(0f, 1f, progress));
             }
         }
 
-        contact = default;
-        if (nearestHit.collider == null)
-            return false;
-        contact = ContactFromHit(nearestHit);
-        return true;
+        point = leg.chain.Clamp(point, master.up);
+        leg.target.SetPositionAndRotation(point, frame * leg.restRotation);
+        leg.previousSupport = support;
+        leg.previousFoot = support != null ? support.InverseTransformPoint(point) : point;
+        leg.previousStridePoint = support != null ? support.InverseTransformPoint(leg.stridePoint) : leg.stridePoint;
     }
 
-    private static Contact ContactFromHit(RaycastHit hit)
+    private Vector3 Swing(LegState leg, Vector3 from, Vector3 to, Vector3 normal, Vector3 endNormal, float t, float maxTravel)
     {
-        return new Contact
+        var chain = leg.chain;
+        var previous = PreviousFoot(leg);
+        var up = master.up;
+        // Adjacent treads share a normal even while the body is pitching. Use it
+        // to rise before crossing the edge, and reverse the path on descent.
+        var sharedNormal = (normal + endNormal).normalized;
+        float alignment = Mathf.InverseLerp(0.5f, 0.95f, Vector3.Dot(normal, endNormal)) *
+            Mathf.InverseLerp(0.2f, 0.6f, Vector3.Dot(sharedNormal, up));
+        var axis = Vector3.Lerp(up, sharedNormal, alignment).normalized;
+        var delta = to - from;
+        float rise = Vector3.Dot(delta, axis);
+        float bias = Mathf.Clamp(rise / Mathf.Max(delta.magnitude * 0.5f, 0.01f), -1f, 1f);
+        float horizontal = t - bias * t * (1f - t);
+        float vertical = t + bias * t * (1f - t);
+        var lift = (up + Vector3.Slerp(normal, endNormal, t) * 0.6f).normalized;
+        var point = from + delta * horizontal + axis * (rise * (vertical - horizontal)) +
+            lift * (stepHeight * Mathf.Sin(t * Mathf.PI));
+
+        var sample = chain.Clamp(Vector3.MoveTowards(previous, point, maxTravel), up);
+        if (probe.SwingClear(chain, sample)) return sample;
+
+        // Round the corner starting from the actual foot. On ascent, gain height
+        // before advancing. On descent, move past the lip before lowering the foot.
+        var remaining = to - previous;
+        var verticalTravel = Vector3.Project(remaining, axis);
+        var around = Vector3.Dot(remaining, axis) > 0f ? verticalTravel : remaining - verticalTravel;
+        if (around.sqrMagnitude > 0.0001f)
         {
-            collider = hit.collider,
-            localPoint = hit.collider.transform.InverseTransformPoint(hit.point),
-            localNormal = hit.collider.transform.InverseTransformDirection(hit.normal)
-        };
-    }
-
-    private void FindGroundAt(Vector3 sample, Vector3 home, float radius, Vector3 up, float height, float depth, LegState state,
-        ref float nearest, ref RaycastHit nearestHit)
-    {
-        if (Vector3.ProjectOnPlane(sample - home, up).sqrMagnitude > radius * radius ||
-            !TryProbeSurface(new Ray(sample + up * height, -up), height + depth, out var hit))
-            return;
-
-        // Check the first surface along each ray; never look through a steep or unreachable obstacle.
-        var point = hit.point + hit.normal * footOffset;
-        var distance = (point - home).sqrMagnitude;
-        var reach = state.reach * 0.99f;
-        if (distance >= nearest ||
-            Vector3.Dot(hit.normal, up) < Mathf.Cos(maxGroundAngle * Mathf.Deg2Rad) ||
-            (point - state.hip.position).sqrMagnitude > reach * reach)
-            return;
-
-        nearest = distance;
-        nearestHit = hit;
-    }
-
-    private bool TryProbeSurface(Ray ray, float distance, out RaycastHit nearestHit)
-    {
-        var count = Physics.RaycastNonAlloc(ray, hits, distance, groundLayers, QueryTriggerInteraction.Ignore);
-        // A crowded character/level must not hide the nearest valid ground behind a full buffer.
-        var results = count == hits.Length
-            ? Physics.RaycastAll(ray, distance, groundLayers, QueryTriggerInteraction.Ignore) : hits;
-        if (results != hits)
-            count = results.Length;
-        var nearest = float.PositiveInfinity;
-        nearestHit = default;
-        for (var index = 0; index < count; index++)
-        {
-            var hit = results[index];
-            if (hit.collider == null || hit.distance >= nearest || IsSelfCollider(hit.collider))
-                continue;
-            nearest = hit.distance;
-            nearestHit = hit;
+            var corner = previous + around + axis * stepHeight;
+            sample = chain.Clamp(Vector3.MoveTowards(previous, corner, maxTravel), up);
+            if (probe.SwingClear(chain, sample)) return sample;
         }
-        return nearestHit.collider != null;
-    }
-
-    private bool IsSelfCollider(Collider collider)
-    {
-        return selfCollisionRoot != null && collider.transform.IsChildOf(selfCollisionRoot);
+        float clearance = Mathf.Max(footRadius, Mathf.Max(stepHeight * 0.5f, 0.05f));
+        for (int i = 1; i <= 6; i++)
+        {
+            sample = chain.Clamp(Vector3.MoveTowards(previous, point + up * (i * clearance), maxTravel), up);
+            if (probe.SwingClear(chain, sample)) return sample;
+        }
+        return to;
     }
 
     private void OnDrawGizmosSelected()
     {
-        if (!drawGizmos)
+        if (!drawGizmos || master == null) return;
+        if (Application.isPlaying && states != null)
+        {
+            foreach (var leg in states)
+            {
+                DrawProbe(leg.home + leg.lead);
+                if (leg.target == null) continue;
+                Gizmos.color = leg.landing.Valid ? Color.yellow : leg.planted.Valid ? Color.green : Color.red;
+                if (drawTargetPoints) Gizmos.DrawSphere(leg.target.position, 0.035f);
+                var next = leg.landing.Valid ? leg.landing : leg.candidate;
+                if (!next.Valid) continue;
+                var point = next.Position(footOffset);
+                Gizmos.color = Color.cyan;
+                if (drawTargetPoints) Gizmos.DrawWireSphere(point, 0.04f);
+                if (!drawDirections) continue;
+                Gizmos.DrawLine(leg.target.position, point);
+                Gizmos.DrawRay(point, next.Normal * 0.2f);
+            }
             return;
+        }
 
-        var previousColor = Gizmos.color;
-        if (states != null && master != null)
+        if (legGroups == null) return;
+        foreach (var group in legGroups)
         {
-            foreach (var state in states)
+            if (group == null || group.legs == null) continue;
+            foreach (var ik in group.legs)
             {
-                if (state.target == null)
-                    continue;
-
-                var home = master.TransformPoint(state.homeLocal);
-                var color = state.stepping ? Color.cyan : state.planted.IsValid ? Color.green : Color.red;
-                DrawLegGizmos(home, state.footPosition, color);
-
-                var landing = state.stepping && IsReachableContact(state.landing, state) ? state.landing
-                    : state.hasCandidate ? state.candidate : default;
-                if (landing.IsValid)
-                {
-                    var point = FootPoint(landing);
-                    Gizmos.color = Color.magenta;
-                    if (drawTargetPoints)
-                        Gizmos.DrawWireSphere(point, GizmoPointRadius);
-                    if (drawDirections)
-                        DrawGizmoArrow(state.footPosition, point);
-                }
-                if (drawDirections)
-                {
-                    Gizmos.color = Color.blue;
-                    DrawGizmoArrow(home, home + Vector3.ClampMagnitude(state.velocity * Mathf.Max(0.01f, stepDuration),
-                        Mathf.Max(0.01f, stepDistance)));
-                }
+                if (ik == null || !ik.IsValid()) continue;
+                DrawProbe(ik.data.target.position);
             }
-        }
-        else if (legGroups != null)
-        {
-            // Preview authored targets without initializing the gait or moving any transforms.
-            foreach (var group in legGroups)
-            {
-                if (group == null || group.legs == null)
-                    continue;
-                foreach (var ik in group.legs)
-                    if (ik != null && ik.data.target != null)
-                        DrawLegGizmos(ik.data.target.position, ik.data.target.position, Color.green);
-            }
-        }
-        Gizmos.color = previousColor;
-    }
-
-    private void DrawLegGizmos(Vector3 home, Vector3 footPosition, Color footColor)
-    {
-        if (drawTargetPoints)
-        {
-            Gizmos.color = Color.yellow;
-            Gizmos.DrawWireSphere(home, GizmoPointRadius);
-            Gizmos.color = footColor;
-            Gizmos.DrawSphere(footPosition, GizmoPointRadius);
-        }
-
-        var up = SurfaceUp;
-        var right = Vector3.Cross(up, Mathf.Abs(up.y) < 0.99f ? Vector3.up : Vector3.forward).normalized;
-        var forward = Vector3.Cross(right, up);
-        var top = home + up * probeHeight;
-        var bottom = home - up * probeDepth;
-        if (drawRadius)
-        {
-            Gizmos.color = Color.yellow;
-            Gizmos.DrawWireSphere(home, Mathf.Max(0f, stepDistance));
-            if (footRadius > 0f)
-            {
-                // The probe cylinder follows the spider's surface frame.
-                const int segments = 24;
-                var previous = right * footRadius;
-                for (var index = 1; index <= segments; index++)
-                {
-                    var angle = index * (Mathf.PI * 2f / segments);
-                    var offset = (right * Mathf.Cos(angle) + forward * Mathf.Sin(angle)) * footRadius;
-                    Gizmos.DrawLine(top + previous, top + offset);
-                    Gizmos.DrawLine(bottom + previous, bottom + offset);
-                    if (index % (segments / 4) == 0)
-                        Gizmos.DrawLine(top + offset, bottom + offset);
-                    previous = offset;
-                }
-                Gizmos.color = footColor;
-                Gizmos.DrawWireSphere(footPosition, footRadius);
-            }
-        }
-        if (drawDirections)
-        {
-            Gizmos.color = Color.yellow;
-            DrawGizmoArrow(top, bottom);
         }
     }
 
-    private static void DrawGizmoArrow(Vector3 start, Vector3 end)
+    private void DrawProbe(Vector3 home)
     {
-        var direction = end - start;
-        var length = direction.magnitude;
-        if (length <= 0.0001f)
-            return;
-
-        direction /= length;
-        var side = Vector3.Cross(direction, Vector3.up);
-        if (side.sqrMagnitude < 0.001f)
-            side = Vector3.Cross(direction, Vector3.right);
-        side.Normalize();
-        var up = Vector3.Cross(direction, side);
-        var headLength = Mathf.Min(length * 0.25f, GizmoPointRadius * 2f);
-        var headBase = end - direction * headLength;
-        var headWidth = headLength * 0.5f;
-        Gizmos.DrawLine(start, end);
-        Gizmos.DrawLine(end, headBase + side * headWidth);
-        Gizmos.DrawLine(end, headBase - side * headWidth);
-        Gizmos.DrawLine(end, headBase + up * headWidth);
-        Gizmos.DrawLine(end, headBase - up * headWidth);
+        Gizmos.color = Color.gray;
+        if (drawTargetPoints) Gizmos.DrawWireSphere(home, 0.035f);
+        if (drawRadius) Gizmos.DrawWireSphere(home, footRadius);
+        if (drawDirections) Gizmos.DrawLine(home + master.up * probeHeight, home - master.up * probeDepth);
     }
 }

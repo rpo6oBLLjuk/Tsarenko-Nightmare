@@ -518,16 +518,25 @@ MonoBehaviour:
   groundLayers:
     serializedVersion: 2
     m_Bits: 65
-  probeHeight: 2
-  probeDepth: 2
-  footRadius: 0.1
-  maxGroundAngle: 85
-  footOffset: 0.015
+  probeHeight: 1.07
+  probeDepth: 1.6
+  footRadius: 0.5
+  footOffset: 0
+  footSpacing: 0.07
+  maxGroundAngle: 180
+  edgeSearchDepth: 5
+  edgeSearchSamples: 8
+  preventLegsThroughGeometry: 1
+  reachLimit: 1
+  maxMovingGroups: 2
   stepDistance: 1
-  stepAngle: 25
-  stepDuration: 0.5
-  stepHeight: 0.2
-  useLateUpdate: 1
+  stepAngle: 90
+  stepDuration: 0.14
+  stepSpeed: 17
+  stepHeight: 0.18
+  predictionTime: 0.065
+  strideLead: 0.28
+  footRotationWeight: 1
   drawGizmos: 1
   drawTargetPoints: 1
   drawRadius: 0
@@ -551,6 +560,8 @@ MonoBehaviour:
     m_Bits: 65
   surfaceProbeDistance: 0.5
   surfaceRotationSpeed: 360
+  hoverHeight: 0.5
+  hoverSmoothTime: 0.2
   mouseSensitivity: 0.15
   turnSpeed: 180
   lockCursor: 1
@@ -606,7 +617,7 @@ CapsuleCollider:
   m_Radius: 0.5
   m_Height: 0.5
   m_Direction: 1
-  m_Center: {x: 0, y: 0.75, z: 0}
+  m_Center: {x: 0, y: 1, z: 0}
 --- !u!54 &4093297142453763026
 Rigidbody:
   m_ObjectHideFlags: 0
