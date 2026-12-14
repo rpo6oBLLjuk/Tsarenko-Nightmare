@@ -520,26 +520,26 @@ MonoBehaviour:
     m_Bits: 65
   probeHeight: 1.25
   probeDepth: 1.6
-  footRadius: 0.1
-  footOffset: 0.015
+  footRadius: 0.2
+  footOffset: 0
   footSpacing: 0.07
   maxGroundAngle: 180
   wallReach: 0.45
   wallHeight: 0.55
   edgeGripDepth: 0.22
   edgeSearchDepth: 0.65
-  edgeSearchSamples: 4
+  edgeSearchSamples: 8
   preventLegsThroughGeometry: 1
   reachLimit: 0.97
   maxMovingGroups: 2
-  stepDistance: 0.34
-  stepAngle: 20
-  stepDuration: 0.14
+  stepDistance: 0.7
+  stepAngle: 90
+  stepDuration: 0.2
   stepSpeed: 17
   stepHeight: 0.18
   predictionTime: 0.065
   strideLead: 0.28
-  footRotationWeight: 1
+  footRotationWeight: 0.25
   drawGizmos: 1
   drawTargetPoints: 1
   drawRadius: 0
