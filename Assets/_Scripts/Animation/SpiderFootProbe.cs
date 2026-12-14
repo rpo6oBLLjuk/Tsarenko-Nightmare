@@ -60,6 +60,7 @@ internal sealed class SpiderFootProbe
     private bool checkBones;
     private Vector3 up, right, center;
     private float height, depth, radius, offset, minDot, wrapDepth;
+    private float wallReach, wallHeight, gripDepth;
     private int samples;
 
     public void Configure(Transform body, Transform ignore, int layers, float above, float below,
@@ -80,6 +81,13 @@ internal sealed class SpiderFootProbe
         samples = inwardSamples;
     }
 
+    public void ConfigureCorners(float reach, float rise, float drop)
+    {
+        wallReach = reach;
+        wallHeight = rise;
+        gripDepth = Mathf.Min(drop, wrapDepth);
+    }
+
     private Chain chain;
     private Vector3 desired;
     private float bestScore;
@@ -90,6 +98,12 @@ internal sealed class SpiderFootProbe
         if (!contact.Valid || (mask & (1 << contact.surface.gameObject.layer)) == 0) return false;
         var point = contact.Position(offset);
         return leg.CanReach(point) && Vector3.Dot(contact.Normal, up) >= minDot && Clear(leg, point, contact.Normal);
+    }
+
+    public bool IsWallBrace(Contact contact)
+    {
+        return wallReach > 0f && contact.Valid && Mathf.Abs(Vector3.Dot(contact.Normal, up)) <= 0.4f &&
+            Vector3.Dot(contact.Position(0f) - center, up) > wallHeight * 0.5f;
     }
 
     // Only probe the neighbourhood on a conflict. On a rail the direction
@@ -170,28 +184,38 @@ internal sealed class SpiderFootProbe
         return best.Valid ? best : fallback;
     }
 
-    public Contact Find(Chain leg, Vector3 goal)
+    public Contact Find(Chain leg, Vector3 goal, Contact support = default)
     {
         chain = leg;
         desired = goal;
         best = default;
         bestScore = float.PositiveInfinity;
 
+        // At an inside corner a perfect floor hit is still possible. Look along
+        // this leg's footprint before accepting that hit, even while standing still.
+        var outward = Vector3.ProjectOnPlane(goal - center, up);
+        var rim = center + outward;
+        if (wallReach > 0f && TryGrip(center + up * wallHeight, outward, wallReach, support))
+            return best;
+
         var origin = goal + up * height;
         Sample(origin, -up, height + depth);
-        // Most frames on a flat surface only need the exact ray and the two bone checks.
         if (bestScore < 0.04f && Vector3.Dot(best.Normal, up) > 0.995f)
             return best;
 
+        // On an outside corner the foot is already beyond the lip. Cast back
+        // towards the body from below it so the side wins over the rim itself.
+        if (!best.Valid && gripDepth > 0f && TryGrip(rim - up * gripDepth, -outward, 0f, support))
+            return best;
+
         if (radius > 0f) Sample(origin, -up, height + depth, radius);
-        var inward = Vector3.ProjectOnPlane(center - goal, up);
+        var inward = -outward;
         var lateral = Vector3.Project(inward, right);
         var forward = inward - lateral;
         var below = goal - up * wrapDepth;
 
         // Find a rim even when the vertical column misses it entirely. Axis sweeps keep
         // the feet spread along a narrow beam instead of converging at the body centre.
-        var rim = goal + Vector3.Project(center - goal, up);
         // The first side hit also tells us the cross-section of a rail. Approach
         // perpendicular to it, even when neither spider axis follows the rail.
         if (inward.sqrMagnitude > 0.0001f && Cast(rim, inward.normalized, inward.magnitude + radius, radius, out var edge))
@@ -238,6 +262,33 @@ internal sealed class SpiderFootProbe
             Sample(above + inside * radius, -up, height + depth);
         }
         return best;
+    }
+
+    private bool TryGrip(Vector3 origin, Vector3 direction, float extraReach, Contact support)
+    {
+        float distance = direction.magnitude;
+        if (distance < 0.001f) return false;
+        var ray = direction / distance;
+        // Measure reach perpendicular to the wall. An oblique leg needs a longer
+        // discovery ray, then a second cast to keep its place along the wall.
+        const float minFacing = 0.5f;
+        float margin = Mathf.Min(extraReach * 0.25f, 0.08f);
+        if (!Cast(origin, ray, distance + (extraReach + margin) / minFacing, 0f, out var hit))
+            return false;
+
+        if (Mathf.Abs(Vector3.Dot(hit.normal, up)) > 0.4f) return false;
+        var across = Vector3.ProjectOnPlane(-hit.normal, up).normalized;
+        if (Vector3.Dot(across, ray) < minFacing) return false;
+        if (support.Valid && support.surface == hit.collider && Vector3.Dot(support.Normal, hit.normal) > 0.95f)
+            extraReach += margin;
+        if (Vector3.Dot(hit.point - origin - direction, across) > extraReach) return false;
+
+        var start = origin + (extraReach > 0f ? Vector3.ProjectOnPlane(direction, across) : Vector3.zero);
+        if (Cast(start, across, Vector3.Dot(direction, across) + extraReach + 0.001f, 0f, out var projected) &&
+            Vector3.Dot(projected.normal, hit.normal) > 0.95f)
+            Consider(projected);
+        if (!best.Valid) Consider(hit);
+        return best.Valid;
     }
 
     private void Sweep(Vector3 start, Vector3 delta, float sweepRadius = 0f)

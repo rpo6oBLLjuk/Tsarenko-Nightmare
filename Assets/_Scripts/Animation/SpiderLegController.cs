@@ -53,6 +53,12 @@ public sealed class SpiderLegController : MonoBehaviour
     [Min(0f)] [SerializeField] private float footSpacing = 0.07f;
     [Tooltip("Contact angle relative to SpiderMaster.up. Values above 90 allow gripping the far side of a rim.")]
     [Range(0f, 180f)] [SerializeField] private float maxGroundAngle = 110f;
+    [Tooltip("How far beyond a foot's usual stance to look for a nearby wall. Set to zero to disable wall bracing.")]
+    [Min(0f)] [SerializeField] private float wallReach = 0.45f;
+    [Tooltip("Height above the spider's base at which to brace against an inside corner.")]
+    [Min(0f)] [SerializeField] private float wallHeight = 0.55f;
+    [Tooltip("How far below an exposed lip to grip its outside face when a foot extends over the edge.")]
+    [Min(0f)] [SerializeField] private float edgeGripDepth = 0.22f;
     [Tooltip("Depth of the inward sweeps under the spider for rounded surfaces, steps and narrow ledges.")]
     [Min(0f)] [SerializeField] private float edgeSearchDepth = 0.65f;
     [Tooltip("Additional inward probe samples. Zero is fastest; add samples for sparse surfaces or large gaps.")]
@@ -342,15 +348,19 @@ public sealed class SpiderLegController : MonoBehaviour
             var velocity = Vector3.ProjectOnPlane(leg.stridePoint - previous, master.up) / dt;
             speed = Mathf.Max(speed, velocity.magnitude);
             leg.lead = Vector3.ClampMagnitude(velocity * predictionTime, strideLead);
-            leg.candidate = probe.Find(leg.chain, leg.home + leg.lead);
+            var support = leg.landing.Valid ? leg.landing : leg.planted;
+            leg.candidate = probe.Find(leg.chain, leg.home + leg.lead, support);
             if (!leg.candidate.Valid && leg.lead.sqrMagnitude > 0.0001f)
-                leg.candidate = probe.Find(leg.chain, leg.home);
+                leg.candidate = probe.Find(leg.chain, leg.home, support);
 
             if (leg.landing.Valid) continue;
             // A missing support or an obstructed shin must not wait for its turn.
-            if (!probe.CanKeep(leg.chain, leg.planted))
+            bool displaced = !probe.CanKeep(leg.chain, leg.planted);
+            if (displaced)
                 Plant(leg, SpaceContact(leg, probe.Recover(leg.chain, leg.planted, leg.candidate)));
             leg.urgency = StepUrgency(leg);
+            // An emergency correction close to an edge buys time for a real step.
+            if (displaced && leg.urgency >= 1f) leg.urgency += 2f;
         }
 
         int slots = Mathf.Clamp(maxMovingGroups, 1, Mathf.Max(1, groups.Length - 1));
@@ -375,6 +385,7 @@ public sealed class SpiderLegController : MonoBehaviour
         previousRotation = master.rotation;
         probe.Configure(master, selfCollisionRoot, groundLayers.value, probeHeight, probeDepth,
             footRadius, footOffset, maxGroundAngle, edgeSearchDepth, edgeSearchSamples, preventLegsThroughGeometry);
+        probe.ConfigureCorners(wallReach, wallHeight, edgeGripDepth);
     }
 
     private void UpdateChain(LegState leg)
@@ -414,6 +425,28 @@ public sealed class SpiderLegController : MonoBehaviour
         return urgency;
     }
 
+    // In a corner keep the least displaced brace planted until another foot can
+    // take its place. Bound the hold so a lone leg can still walk along a wall.
+    private LegState WallAnchor()
+    {
+        LegState anchor = null;
+        foreach (var leg in states)
+        {
+            if (leg.landing.Valid || !probe.IsWallBrace(leg.planted)) continue;
+            if (anchor == null || leg.urgency < anchor.urgency) anchor = leg;
+        }
+        if (anchor == null) return null;
+        var normal = anchor.planted.Normal;
+        foreach (var leg in states)
+        {
+            var next = leg.landing.Valid ? leg.landing : leg.candidate;
+            if (!probe.IsWallBrace(next) || Vector3.Dot(next.Normal, normal) < 0.95f) continue;
+            if (leg != anchor || Vector3.Distance(next.Position(footOffset), anchor.planted.Position(footOffset)) < stepDistance + strideLead)
+                return anchor;
+        }
+        return null;
+    }
+
     private void ScheduleGroups(int slots, float advance)
     {
         int moving = 0;
@@ -424,6 +457,7 @@ public sealed class SpiderLegController : MonoBehaviour
             moving++;
             youngest = Mathf.Min(youngest, group.progress);
         }
+        var anchor = moving < slots ? WallAnchor() : null;
         while (moving < slots)
         {
             int chosen = -1;
@@ -434,7 +468,7 @@ public sealed class SpiderLegController : MonoBehaviour
                 if (groups[index].moving) continue;
                 foreach (var leg in groups[index].legs)
                 {
-                    if (leg.urgency < 1f || leg.urgency <= priority + 0.001f) continue;
+                    if (leg == anchor || leg.urgency < 1f || leg.urgency <= priority + 0.001f) continue;
                     priority = leg.urgency;
                     chosen = index;
                 }
@@ -445,7 +479,8 @@ public sealed class SpiderLegController : MonoBehaviour
             var group = groups[chosen];
             group.progress = 0f;
             group.moving = true;
-            foreach (var leg in group.legs) leg.landing = leg.candidate;
+            foreach (var leg in group.legs)
+                if (leg != anchor) leg.landing = leg.candidate;
             nextGroup = (chosen + 1) % groups.Length;
             youngest = 0f;
             moving++;
@@ -465,6 +500,7 @@ public sealed class SpiderLegController : MonoBehaviour
         bool arrived = group.progress >= 1f;
         foreach (var leg in group.legs)
         {
+            if (!leg.landing.Valid) continue;
             UpdateLanding(leg, group.progress);
             // A late change of foothold may require extra travel. Bound this extension
             // so an obstacle or a fast platform cannot stall the rest of the gait.
