@@ -14,6 +14,8 @@ public sealed class PlayerController : MonoBehaviour
     [Header("Movement")]
     [Tooltip("Walking speed in world-space meters per second.")]
     [Min(0f)][SerializeField] private float moveSpeed = 3f;
+    [Tooltip("Speed multiplier while Player/Sprint is held.")]
+    [Min(1f)][SerializeField] private float sprintMultiplier = 1.6f;
     [Tooltip("Downward acceleration in meters per second squared.")]
     [Min(0f)][SerializeField] private float gravity = 20f;
 
@@ -82,6 +84,9 @@ public sealed class PlayerController : MonoBehaviour
     private InputAction moveAction;
     private InputAction lookAction;
     private InputAction jumpAction;
+    private InputAction sprintAction;
+    private bool sprinting;
+    private float WalkingSpeed => moveSpeed * (sprinting ? sprintMultiplier : 1f);
     private bool jumping;
     private float jumpTime;
     private Vector3 fallVelocity;
@@ -91,6 +96,8 @@ public sealed class PlayerController : MonoBehaviour
     public Vector3 Velocity { get; private set; }
     public bool IsGrounded { get; private set; }
     public bool IsJumping => jumping;
+    public bool IsSprinting => sprinting;
+    public float MoveSpeed => moveSpeed;
     public Vector3 SurfaceUp => transform.up;
     private float HoverClearance => Mathf.Max(SkinWidth, hoverHeight);
 
@@ -113,6 +120,7 @@ public sealed class PlayerController : MonoBehaviour
         moveAction = actions != null ? actions.FindAction("Player/Move") : null;
         lookAction = actions != null ? actions.FindAction("Player/Look") : null;
         jumpAction = actions != null ? actions.FindAction("Player/Jump") : null;
+        sprintAction = actions != null ? actions.FindAction("Player/Sprint") : null;
         if (moveAction == null || lookAction == null)
         {
             Debug.LogError($"{nameof(PlayerController)}: assign project-wide Input Actions containing Player/Move and Player/Look (Vector2).", this);
@@ -157,6 +165,7 @@ public sealed class PlayerController : MonoBehaviour
 
     private void OnDisable()
     {
+        sprinting = false;
         jumping = false;
         fallVelocity = Vector3.zero;
         hoverVelocity = Vector3.zero;
@@ -221,6 +230,7 @@ public sealed class PlayerController : MonoBehaviour
         }
         if (CanReadInput(moveAction, readCursorInput))
             input = Vector2.ClampMagnitude(moveAction.ReadValue<Vector2>(), 1f);
+        sprinting = sprintAction != null && CanReadInput(sprintAction, readCursorInput) && sprintAction.IsPressed();
 
         if (jumpAction != null && CanReadInput(jumpAction, readCursorInput) && jumpAction.WasPressedThisFrame())
         {
@@ -233,7 +243,7 @@ public sealed class PlayerController : MonoBehaviour
         GetCapsule(position, rotation, out _, out _, out var radius);
         // Sweep every displacement; smaller steps also let surface probes follow corners
         // at high speed instead of skipping from one side of a ledge to the other.
-        var travel = (moveSpeed + fallVelocity.magnitude + hoverVelocity.magnitude + gravity * deltaTime) * deltaTime;
+        var travel = (WalkingSpeed + fallVelocity.magnitude + hoverVelocity.magnitude + gravity * deltaTime) * deltaTime;
         var steps = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(deltaTime * 60f, Mathf.Max(
             travel / Mathf.Max(0.05f, radius * 0.25f), surfaceRotationSpeed * deltaTime / 5f))), 1, 64);
         var stepTime = deltaTime / steps;
@@ -318,7 +328,7 @@ public sealed class PlayerController : MonoBehaviour
         }
 
         direction = rotation * new Vector3(input.x, 0f, input.y);
-        driveVelocity = direction * moveSpeed;
+        driveVelocity = direction * WalkingSpeed;
         MoveAndSlide(ref position, rotation, (driveVelocity + fallVelocity) * deltaTime);
         if (hasSupport)
             ApplyHover(ref position, rotation, normal, gap + Vector3.Dot(CapsuleCenter(position, rotation) - center, normal), deltaTime);
@@ -431,7 +441,7 @@ public sealed class PlayerController : MonoBehaviour
         var up = rotation * Vector3.up;
         GetCapsule(position, rotation, out _, out var bottom, out var radius);
         float range = radius + HoverClearance + surfaceProbeDistance;
-        var lead = Vector3.ClampMagnitude(direction * (moveSpeed * lookAheadTime), stanceRadius);
+        var lead = Vector3.ClampMagnitude(direction * (WalkingSpeed * lookAheadTime), stanceRadius);
         var forward = direction.sqrMagnitude > 0.0001f ? direction.normalized : rotation * Vector3.forward;
         var right = Vector3.Cross(up, forward);
         var previous = supportCollider;
