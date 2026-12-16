@@ -561,8 +561,12 @@ MonoBehaviour:
   surfaceLayers:
     serializedVersion: 2
     m_Bits: 65
-  surfaceProbeDistance: 0.5
+  surfaceProbeDistance: 2
   surfaceRotationSpeed: 360
+  stanceRadius: 0.55
+  lookAheadTime: 0.07
+  tiltHalfLife: 0.055
+  pushForce: 65
   hoverHeight: 0.5
   hoverSmoothTime: 0.2
   mouseSensitivity: 0.15

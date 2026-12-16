@@ -425320,6 +425320,10 @@ PrefabInstance:
       propertyPath: m_Name
       value: Nightmare_Unity
       objectReference: {fileID: 0}
+    - target: {fileID: 3987665830438317404, guid: bdc39ff5985aa4a4fbf8967cbe0ff4cb, type: 3}
+      propertyPath: stanceRadius
+      value: 2
+      objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
     m_AddedGameObjects: []

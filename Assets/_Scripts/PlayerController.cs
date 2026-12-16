@@ -24,6 +24,16 @@ public sealed class PlayerController : MonoBehaviour
     [Min(0.01f)][SerializeField] private float surfaceProbeDistance = 0.35f;
     [Tooltip("Maximum speed of aligning the body's up axis with the surface normal, in degrees per second.")]
     [Min(1f)][SerializeField] private float surfaceRotationSpeed = 360f;
+    [Tooltip("Radius of the support samples around the body, in meters.")]
+    [Min(0.01f)][SerializeField] private float stanceRadius = 0.55f;
+    [Tooltip("Seconds of movement to sample ahead of the capsule.")]
+    [Min(0f)][SerializeField] private float lookAheadTime = 0.07f;
+    [Tooltip("Time in seconds to halve the remaining tilt error.")]
+    [Min(0.001f)][SerializeField] private float tiltHalfLife = 0.055f;
+
+    [Header("Pushing")]
+    [Tooltip("Maximum force in newtons applied to a dynamic obstacle outside Surface Layers. Zero disables pushing.")]
+    [Min(0f)][SerializeField] private float pushForce = 65f;
 
     [Header("Hover")]
     [Tooltip("Desired gap between the capsule and its supporting surface, in world-space meters.")]
@@ -44,6 +54,8 @@ public sealed class PlayerController : MonoBehaviour
 
     private readonly RaycastHit[] castHits = new RaycastHit[32];
     private readonly Collider[] overlaps = new Collider[32];
+    private readonly RaycastHit[] footprint = new RaycastHit[8];
+    private Vector3 driveVelocity;
     private CapsuleCollider capsule;
     private Rigidbody body;
     private CharacterController legacyController;
@@ -139,7 +151,8 @@ public sealed class PlayerController : MonoBehaviour
         Velocity = Vector3.zero;
         if (motorEnabled)
         {
-            //RestoreOriginalParent();
+            driveVelocity = Vector3.zero;
+            if (gameObject.activeInHierarchy) RestoreOriginalParent();
             if (capsule != null)
             {
                 capsule.enabled = false;
@@ -220,13 +233,8 @@ public sealed class PlayerController : MonoBehaviour
         ResolveOverlaps(ref position, rotation);
         var up = rotation * Vector3.up;
         var direction = rotation * new Vector3(input.x, 0f, input.y);
-        var hasSupport = TryFindSupport(position, rotation, up, out var support, out _);
-        var wall = default(RaycastHit);
-        var hasWall = direction.sqrMagnitude > 0.0001f &&
-            TryCast(position, rotation, direction.normalized, HoverClearance + surfaceProbeDistance + moveSpeed * deltaTime, out wall) &&
-            IsClimbable(wall.collider) && Vector3.Dot(wall.normal, up) < 0.95f;
-
-        var normal = hasWall ? wall.normal : hasSupport ? support.normal : Vector3.up;
+        var hasSupport = SampleSupport(position, rotation, direction, out var normal, out var gap);
+        if (!hasSupport) normal = Vector3.up;
         var alignment = Vector3.Dot(up, normal) < -0.9999f
             ? Quaternion.AngleAxis(180f, rotation * Vector3.forward)
             : Quaternion.FromToRotation(up, normal);
@@ -234,7 +242,8 @@ public sealed class PlayerController : MonoBehaviour
         var center = CapsuleCenter(position, rotation);
         // Exponential damping eases into the surface normal at the same rate across
         // frame rates and motor substeps. Player-controlled yaw remains immediate.
-        var rotationStep = Mathf.Min(Quaternion.Angle(rotation, targetRotation), Mathf.Max(1f, surfaceRotationSpeed) * deltaTime);
+        var blend = 1f - Mathf.Pow(0.5f, deltaTime / tiltHalfLife);
+        var rotationStep = Mathf.Min(Quaternion.Angle(rotation, targetRotation) * blend, surfaceRotationSpeed * deltaTime);
         rotation = Quaternion.RotateTowards(rotation, targetRotation, rotationStep);
         // Rotate about the collider centre, so a centre offset does not drive the capsule
         // through the old surface while the root turns onto the new one.
@@ -242,7 +251,7 @@ public sealed class PlayerController : MonoBehaviour
         ResolveOverlaps(ref position, rotation);
 
         var wasGrounded = IsGrounded;
-        IsGrounded = hasSupport || hasWall;
+        IsGrounded = hasSupport;
         if (IsGrounded)
         {
             if (!wasGrounded)
@@ -258,32 +267,27 @@ public sealed class PlayerController : MonoBehaviour
         }
 
         direction = rotation * new Vector3(input.x, 0f, input.y);
-        MoveAndSlide(ref position, rotation, (direction * moveSpeed + fallVelocity) * deltaTime);
+        driveVelocity = direction * moveSpeed;
+        MoveAndSlide(ref position, rotation, (driveVelocity + fallVelocity) * deltaTime);
+        if (hasSupport)
+            ApplyHover(ref position, rotation, normal, gap + Vector3.Dot(CapsuleCenter(position, rotation) - center, normal), deltaTime);
+    }
 
-        up = rotation * Vector3.up;
-        // Keep using the approaching wall during a transition, even while the old
-        // floor is still under the capsule. Both use the same soft height correction.
-        var supportDirection = hasWall ? wall.normal : up;
-        var hasHoverSupport = TryFindSupport(position, rotation, supportDirection, out var hoverSupport, out var gap);
-        if (!hasHoverSupport && hasWall)
-            hasHoverSupport = TryFindSupport(position, rotation, up, out hoverSupport, out gap);
-        if (hasHoverSupport)
-        {
-            if (!IsGrounded)
-                hoverVelocity = fallVelocity;
-            ApplyHover(ref position, rotation, hoverSupport.normal, gap, deltaTime);
-            IsGrounded = true;
-            fallVelocity = Vector3.zero;
-            supportCollider = hoverSupport.collider;
-        }
-        else
-        {
-            if (IsGrounded)
-                fallVelocity = hoverVelocity;
-            hoverVelocity = Vector3.zero;
-            IsGrounded = false;
-            supportCollider = null;
-        }
+    private void FixedUpdate()
+    {
+        // Sweeps stop short of contact, so PhysX never sees a moving kinematic
+        // collider. Transfer only the closing speed at the actual blocking face.
+        if (!motorEnabled || pushForce <= 0f || driveVelocity.sqrMagnitude < 0.0001f) return;
+        if (!TryCast(transform.position, transform.rotation, driveVelocity.normalized,
+            SkinWidth + 0.005f, out var hit) || IsClimbable(hit.collider)) return;
+        var obstacle = hit.rigidbody;
+        if (obstacle == null || obstacle.isKinematic) return;
+
+        var push = Vector3.ProjectOnPlane(-hit.normal, transform.up).normalized;
+        float closingSpeed = Vector3.Dot(driveVelocity - obstacle.GetPointVelocity(hit.point), push);
+        if (closingSpeed <= 0f || Vector3.Dot(driveVelocity, push) <= 0f) return;
+        float impulse = Mathf.Min(pushForce * Time.fixedDeltaTime, obstacle.mass * closingSpeed);
+        obstacle.AddForceAtPosition(push * impulse, hit.point, ForceMode.Impulse);
     }
 
     private void ApplySurfaceParent()
@@ -334,6 +338,112 @@ public sealed class PlayerController : MonoBehaviour
         var actualCorrection = Vector3.Dot(position - start, normal);
         hoverVelocity = Mathf.Abs(actualCorrection - correction) > 0.001f
             ? Vector3.zero : normal * speed;
+    }
+
+    private bool SampleSupport(Vector3 position, Quaternion rotation, Vector3 direction, out Vector3 normal, out float gap)
+    {
+        var up = rotation * Vector3.up;
+        GetCapsule(position, rotation, out _, out var bottom, out var radius);
+        float range = radius + HoverClearance + surfaceProbeDistance;
+        var lead = Vector3.ClampMagnitude(direction * (moveSpeed * lookAheadTime), stanceRadius);
+        var forward = direction.sqrMagnitude > 0.0001f ? direction.normalized : rotation * Vector3.forward;
+        var right = Vector3.Cross(up, forward);
+        var previous = supportCollider;
+        supportCollider = null;
+        float strongest = 0f;
+        float total = 0f;
+        normal = Vector3.zero;
+        gap = 0f;
+
+        float ahead = 0f, behind = 0f;
+
+        var slope = Vector3.zero;
+        int pairs = 0;
+        int half = footprint.Length / 2;
+        for (int i = 0; i < footprint.Length; i++)
+        {
+            footprint[i] = default;
+            float angle = i * (Mathf.PI / half);
+            // Keep the rear samples behind the body even at full speed.
+            float longitudinal = Mathf.Cos(angle);
+            var offset = (forward * longitudinal + right * Mathf.Sin(angle)) * stanceRadius +
+                lead * Mathf.Max(0f, longitudinal);
+            if (!Physics.Raycast(bottom + offset, -up, out var hit, range, surfaceLayers, QueryTriggerInteraction.Ignore) ||
+                !IsObstacle(hit.collider)) continue;
+            float alignment = Vector3.Dot(hit.normal, up);
+            if (alignment <= 0.1f) continue;
+            footprint[i] = hit;
+            // Opposite samples span separate treads even when all individual
+            // normals point straight up. Fit their average rise over run.
+            if (i >= half && footprint[i - half].collider != null)
+            {
+                var span = hit.point - footprint[i - half].point;
+                var run = Vector3.ProjectOnPlane(span, up);
+                slope += run * (Vector3.Dot(span, up) / Mathf.Max(0.0001f, run.sqrMagnitude));
+                pairs++;
+            }
+
+            // Project each local tangent plane back to the capsule. A slope
+            // sampled ahead should not raise the body by the look-ahead distance.
+            float clearance = Vector3.Dot(bottom - hit.point, hit.normal) - radius;
+            float weight = alignment * Mathf.Clamp01((range - hit.distance) / surfaceProbeDistance);
+            if (longitudinal > 0.5f) ahead += weight;
+            if (longitudinal < -0.5f) behind += weight;
+            normal += hit.normal * weight;
+            gap += Mathf.Max(0f, clearance) * weight;
+            total += weight;
+            float priority = weight * (hit.collider == previous ? 1.2f : 1f);
+            if (priority > strongest)
+            {
+                strongest = priority;
+                supportCollider = hit.collider;
+            }
+        }
+
+        // A capsule touching the lip of a hole reports a radial edge normal.
+        // Fade its influence when the footprint already spans both sides.
+        if (TryFindSupport(position, rotation, up, out var support, out var centerGap))
+        {
+            float weight = 2f * (1f - Mathf.Clamp01(Mathf.Min(ahead, behind)));
+            // At an exposed edge only the rear feet still see the old face.
+            // Let the capsule turn around the lip before it loses contact.
+            if (direction.sqrMagnitude > 0.0001f && ahead == 0f &&
+                Vector3.Dot(support.normal, forward) > 0.01f)
+            {
+                total = gap = 0f;
+                normal = Vector3.zero;
+                pairs = 0;
+            }
+            normal += support.normal * weight;
+            gap += centerGap * weight;
+            total += weight;
+            supportCollider = support.collider;
+        }
+
+        if (total > 0f)
+        {
+            normal.Normalize();
+            if (pairs >= 2)
+            {
+                var spanNormal = (up - slope * (2f / pairs)).normalized;
+                normal = Vector3.Lerp(normal, spanNormal, 0.5f * pairs / half).normalized;
+            }
+            gap /= total;
+        }
+
+        // Blend into an approaching face as the clearance closes. At rest a
+        // nearby wall alone must not steer the spider away from its floor.
+        float reach = HoverClearance + surfaceProbeDistance;
+        if (direction.sqrMagnitude > 0.0001f && TryCast(position, rotation, forward, reach, out var wall) &&
+            IsClimbable(wall.collider) && Vector3.Dot(wall.normal, up) < 0.95f)
+        {
+            float blend = total > 0f ? Mathf.SmoothStep(0f, 1f, (reach - wall.distance) / (reach - HoverClearance)) : 1f;
+            normal = total > 0f ? Vector3.Slerp(normal, wall.normal, blend).normalized : wall.normal;
+            float wallGap = Vector3.Dot(bottom - wall.point, wall.normal) - radius;
+            gap = Mathf.Lerp(gap, Mathf.Max(0f, wallGap), blend);
+            if (blend > 0.5f) supportCollider = wall.collider;
+        }
+        return supportCollider != null;
     }
 
     private bool TryFindSupport(Vector3 position, Quaternion rotation, Vector3 up, out RaycastHit hit, out float gap)
