@@ -560,6 +560,7 @@ MonoBehaviour:
   gravity: 20
   jumpSpeed: 20
   jumpDetachTime: 0.1
+  jumpPredictionMultiplier: 3
   surfaceLayers:
     serializedVersion: 2
     m_Bits: 65

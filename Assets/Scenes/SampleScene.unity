@@ -157119,8 +157119,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::CameraController
   _camera: {fileID: 197953268}
   _cameraTarget: {fileID: 670926011}
-  _lerpValue: 0.1
-  _bufferSize: 10
+  _lerpValue: 1
+  _bufferSize: 1
 --- !u!1 &239500823
 GameObject:
   m_ObjectHideFlags: 0

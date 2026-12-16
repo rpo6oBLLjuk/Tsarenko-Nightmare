@@ -24,6 +24,8 @@ public sealed class PlayerController : MonoBehaviour
     [Min(0f)][SerializeField] private float jumpSpeed = 8f;
     [Tooltip("Minimum time before surface attraction can resume after take-off.")]
     [Min(0f)][SerializeField] private float jumpDetachTime = 0.15f;
+    [Tooltip("Multiplier for surface detection distance and look-ahead time during ballistic flight. Does not change the landing distance or gravity.")]
+    [Min(1f)][SerializeField] private float jumpPredictionMultiplier = 3f;
 
     [Header("Surface Movement")]
     [Tooltip("Surfaces the spider can cling to. Other solid colliders still block movement.")]
@@ -89,6 +91,8 @@ public sealed class PlayerController : MonoBehaviour
     private float WalkingSpeed => moveSpeed * (sprinting ? sprintMultiplier : 1f);
     private bool jumping;
     private float jumpTime;
+    private Collider landingSurface;
+    private Vector3 landingLocalNormal;
     private Vector3 fallVelocity;
     private Vector3 hoverVelocity;
     private bool cursorCaptured;
@@ -156,6 +160,7 @@ public sealed class PlayerController : MonoBehaviour
         fallVelocity = Vector3.zero;
         hoverVelocity = Vector3.zero;
         jumping = false;
+        landingSurface = null;
         IsGrounded = false;
         supportCollider = null;
         surfaceParent = originalParent;
@@ -165,6 +170,7 @@ public sealed class PlayerController : MonoBehaviour
 
     private void OnDisable()
     {
+        landingSurface = null;
         sprinting = false;
         jumping = false;
         fallVelocity = Vector3.zero;
@@ -269,14 +275,8 @@ public sealed class PlayerController : MonoBehaviour
             // with its head before its local support probes ever see that floor.
             if (jumpTime >= jumpDetachTime && TryFindLanding(position, rotation, deltaTime, out var landing))
             {
-                var pivot = CapsuleCenter(position, rotation);
-                var upAxis = rotation * Vector3.up;
-                var landingAlignment = Vector3.Dot(upAxis, landing.normal) < -0.9999f
-                    ? Quaternion.AngleAxis(180f, rotation * Vector3.forward)
-                    : Quaternion.FromToRotation(upAxis, landing.normal);
-                rotation = landingAlignment * rotation;
-                position += pivot - CapsuleCenter(position, rotation);
-                ResolveOverlaps(ref position, rotation);
+                landingSurface = landing.collider;
+                landingLocalNormal = landingSurface.transform.localToWorldMatrix.transpose.MultiplyVector(landing.normal).normalized;
                 jumping = false;
                 fallVelocity = Vector3.zero;
                 hoverVelocity = Vector3.zero;
@@ -286,6 +286,20 @@ public sealed class PlayerController : MonoBehaviour
             {
                 supportCollider = null;
                 driveVelocity = Vector3.zero;
+                if (jumpTime >= jumpDetachTime && TryPredictJumpSurface(position, rotation, out var predicted))
+                {
+                    var flightCenter = CapsuleCenter(position, rotation);
+                    var flightUp = rotation * Vector3.up;
+                    var turn = Vector3.Dot(flightUp, predicted.normal) < -0.9999f
+                        ? Quaternion.AngleAxis(180f, rotation * Vector3.forward)
+                        : Quaternion.FromToRotation(flightUp, predicted.normal);
+                    float flightBlend = 1f - Mathf.Pow(0.5f, deltaTime / Mathf.Max(0.001f, tiltHalfLife));
+                    var target = turn * rotation;
+                    rotation = Quaternion.RotateTowards(rotation, target,
+                        Mathf.Min(Quaternion.Angle(rotation, target) * flightBlend, surfaceRotationSpeed * deltaTime));
+                    position += flightCenter - CapsuleCenter(position, rotation);
+                    ResolveOverlaps(ref position, rotation);
+                }
                 var acceleration = Vector3.down * gravity;
                 MoveAndSlide(ref position, rotation, fallVelocity * deltaTime + acceleration * (0.5f * deltaTime * deltaTime));
                 fallVelocity = Vector3.ClampMagnitude(fallVelocity + acceleration * deltaTime, TerminalFallSpeed);
@@ -294,7 +308,29 @@ public sealed class PlayerController : MonoBehaviour
         }
         var up = rotation * Vector3.up;
         var direction = rotation * new Vector3(input.x, 0f, input.y);
-        var hasSupport = SampleSupport(position, rotation, direction, out var normal, out var gap);
+        var probeRotation = rotation;
+        var probePosition = position;
+        if (landingSurface != null)
+        {
+            var landingUp = landingSurface.transform.worldToLocalMatrix.transpose.MultiplyVector(landingLocalNormal).normalized;
+            if (!landingSurface.enabled || !landingSurface.gameObject.activeInHierarchy ||
+                Vector3.Dot(up, landingUp) > 0.995f)
+                landingSurface = null;
+            else
+            {
+                // Sample the new support frame while the visible body catches up.
+                // The normal motor still fits the footprint and limits rotation;
+                // local-down probes must not point back at the take-off wall.
+                var probeAlignment = Vector3.Dot(up, landingUp) < -0.9999f
+                    ? Quaternion.AngleAxis(180f, rotation * Vector3.forward)
+                    : Quaternion.FromToRotation(up, landingUp);
+                probeRotation = probeAlignment * rotation;
+                probePosition += CapsuleCenter(position, rotation) - CapsuleCenter(position, probeRotation);
+            }
+        }
+        var probeDirection = probeRotation * new Vector3(input.x, 0f, input.y);
+        var hasSupport = SampleSupport(probePosition, probeRotation, probeDirection, out var normal, out var gap);
+        if (!hasSupport) landingSurface = null;
         if (!hasSupport) normal = Vector3.up;
         var alignment = Vector3.Dot(up, normal) < -0.9999f
             ? Quaternion.AngleAxis(180f, rotation * Vector3.forward)
@@ -327,7 +363,9 @@ public sealed class PlayerController : MonoBehaviour
             fallVelocity = Vector3.ClampMagnitude(fallVelocity + Vector3.down * (gravity * deltaTime), TerminalFallSpeed);
         }
 
-        direction = rotation * new Vector3(input.x, 0f, input.y);
+        // During landing, walk along the sampled surface rather than driving the
+        // still-tilted body into the floor while its orientation settles.
+        direction = landingSurface != null ? probeDirection : rotation * new Vector3(input.x, 0f, input.y);
         driveVelocity = direction * WalkingSpeed;
         MoveAndSlide(ref position, rotation, (driveVelocity + fallVelocity) * deltaTime);
         if (hasSupport)
@@ -359,6 +397,7 @@ public sealed class PlayerController : MonoBehaviour
         fallVelocity = direction * jumpSpeed;
         hoverVelocity = driveVelocity = Vector3.zero;
         jumping = true;
+        landingSurface = null;
         jumpTime = 0f;
         IsGrounded = false;
         supportCollider = null;
@@ -383,6 +422,34 @@ public sealed class PlayerController : MonoBehaviour
             return true;
 
         landing = default;
+        return false;
+    }
+
+    private bool TryPredictJumpSurface(Vector3 position, Quaternion rotation, out RaycastHit surface)
+    {
+        float multiplier = Mathf.Max(1f, jumpPredictionMultiplier);
+        float distance = (HoverClearance + surfaceProbeDistance) * multiplier;
+        float horizon = Mathf.Max(lookAheadTime * multiplier,
+            distance / Mathf.Max(1f, fallVelocity.magnitude));
+        // Subdivide the ballistic arc rather than casting along the body's forward
+        // axis: orientation may already be changing to meet a different surface.
+        const int segments = 12;
+        var start = Vector3.zero;
+        for (int i = 1; i <= segments; i++)
+        {
+            float time = horizon * i / segments;
+            var end = fallVelocity * time + Vector3.down * (0.5f * gravity * time * time);
+            var delta = end - start;
+            float length = delta.magnitude;
+            if (length > 0.0001f && TryCast(position + start, rotation, delta / length, length + SkinWidth, out surface))
+            {
+                // The first solid obstacle occludes anything behind it, including
+                // non-walkable objects which must not become magnetic supports.
+                return IsClimbable(surface.collider) && Vector3.Dot(delta, surface.normal) < -0.00001f;
+            }
+            start = end;
+        }
+        surface = default;
         return false;
     }
 
