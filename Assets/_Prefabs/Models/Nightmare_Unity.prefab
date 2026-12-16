@@ -558,12 +558,14 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::PlayerController
   moveSpeed: 5
   gravity: 20
+  jumpSpeed: 20
+  jumpDetachTime: 0.1
   surfaceLayers:
     serializedVersion: 2
     m_Bits: 65
   surfaceProbeDistance: 2
   surfaceRotationSpeed: 360
-  stanceRadius: 0.55
+  stanceRadius: 1
   lookAheadTime: 0.07
   tiltHalfLife: 0.055
   pushForce: 65

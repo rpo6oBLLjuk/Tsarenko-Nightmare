@@ -101,6 +101,7 @@ public sealed class SpiderLegController : MonoBehaviour
         public Vector3 homeLocal, hintLocal, home;
         public Quaternion restRotation;
         public float originalRotationWeight;
+        public float suspendedWeight;
         public SpiderFootProbe.Chain chain;
         public Contact planted, candidate, landing;
         public Quaternion plantedFrame;
@@ -121,6 +122,8 @@ public sealed class SpiderLegController : MonoBehaviour
     private LegState[] states;
     private GaitGroup[] groups;
     private Animator animator;
+    private PlayerController movement;
+    private bool jumpSuspended;
     private Vector3 previousPosition;
     private Quaternion previousRotation;
     private float longestLeg;
@@ -141,6 +144,7 @@ public sealed class SpiderLegController : MonoBehaviour
 
     private void OnDisable()
     {
+        RestoreJumpWeights();
         if (states == null) return;
         foreach (var leg in states)
         {
@@ -161,6 +165,25 @@ public sealed class SpiderLegController : MonoBehaviour
         // PlayerController publishes the new pose at -100. Normal animation and
         // Animation Rigging consume these targets later in this same frame.
         if (!EnsureInitialized()) return;
+        if (movement != null && movement.IsJumping)
+        {
+            if (!jumpSuspended)
+            {
+                foreach (var leg in states)
+                {
+                    leg.suspendedWeight = leg.ik.weight;
+                    leg.ik.weight = 0f;
+                }
+                jumpSuspended = true;
+                SteppingLegCount = 0;
+            }
+            return;
+        }
+        if (jumpSuspended)
+        {
+            RestoreJumpWeights();
+            ResetFootPlacement();
+        }
         float dt = animator != null && animator.updateMode == AnimatorUpdateMode.UnscaledTime
             ? Time.unscaledDeltaTime : Time.deltaTime;
         if (dt > 0f) Simulate(dt);
@@ -168,6 +191,7 @@ public sealed class SpiderLegController : MonoBehaviour
 
     private void ResolveReferences()
     {
+        if (movement == null) movement = GetComponentInParent<PlayerController>();
         if (animator == null) animator = GetComponentInParent<Animator>() ?? GetComponentInChildren<Animator>();
         var root = selfCollisionRoot != null ? selfCollisionRoot : animator != null ? animator.transform : transform;
         if (selfCollisionRoot == null) selfCollisionRoot = root;
@@ -180,6 +204,15 @@ public sealed class SpiderLegController : MonoBehaviour
                     break;
                 }
         }
+    }
+
+    private void RestoreJumpWeights()
+    {
+        if (!jumpSuspended) return;
+        if (states != null)
+            foreach (var leg in states)
+                if (leg.ik != null) leg.ik.weight = leg.suspendedWeight;
+        jumpSuspended = false;
     }
 
     private void MigrateLegacyLegs()
